@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ui';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -12,6 +13,7 @@ import 'package:vidbee_flutter/core/services/history_service.dart';
 import 'package:vidbee_flutter/core/services/notification_service.dart';
 import 'package:vidbee_flutter/core/services/ytdlp_service.dart';
 import 'package:vidbee_flutter/core/utils/event_bus.dart';
+import 'package:vidbee_flutter/shared/i18n/app_localizations.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -52,6 +54,8 @@ void main() {
         historyService: HistoryService(dao),
         notificationService: FakeNotificationService(),
       );
+      addTearDown(service.dispose);
+      service.setMaxConcurrentDownloads(1);
 
       await service.initialize();
       await Future<void>.delayed(Duration.zero);
@@ -91,8 +95,194 @@ void main() {
   });
 
   test(
+    'restored queue waits for user action and keeps paused tasks separate',
+    () async {
+      final pending = task('pending', DownloadStatus.pending);
+      final paused = task('paused', DownloadStatus.paused);
+      SharedPreferences.setMockInitialValues({
+        incompleteTasksKey: jsonEncode([pending.toJson(), paused.toJson()]),
+      });
+      final engine = FakeYtDlpService();
+      final service = DownloadService(
+        ytDlpService: engine,
+        historyService: HistoryService(FakeDownloadHistoryDao()),
+        notificationService: FakeNotificationService(),
+      );
+      addTearDown(service.dispose);
+      await service.initialize();
+      service.setMaxConcurrentDownloads(2);
+      expect(engine.startedTaskIds, isEmpty);
+      await service.startQueue();
+      await _waitFor(() => engine.startedTaskIds.isNotEmpty);
+      expect(engine.startedTaskIds, [pending.id]);
+      expect(await service.resumeTask(paused.id), isTrue);
+      expect(await service.resumeTask(paused.id), isFalse);
+      await _waitFor(() => engine.startedTaskIds.length == 2);
+      expect(engine.startedTaskIds, [pending.id, paused.id]);
+    },
+  );
+
+  test(
+    'pause and immediate resume wait for the prior process to exit',
+    () async {
+      final first = Completer<String?>();
+      var starts = 0;
+      final engine = FakeYtDlpService(
+        onStart: (_) =>
+            ++starts == 1 ? first.future : '/downloads/finished.mp4',
+      );
+      final dao = FakeDownloadHistoryDao();
+      final background = FakeBackgroundDownloadService();
+      final service = DownloadService(
+        ytDlpService: engine,
+        historyService: HistoryService(dao),
+        notificationService: FakeNotificationService(),
+        backgroundDownloadService: background,
+      );
+      addTearDown(service.dispose);
+      final added = await service.addTask(url: 'https://example.com/pause');
+      await _waitFor(() => starts == 1);
+      expect(await service.pauseTask(added.id), isTrue);
+      expect(service.getAllTasks().single.status, DownloadStatus.paused);
+      final prefs = await SharedPreferences.getInstance();
+      expect(
+        jsonDecode(prefs.getString(incompleteTasksKey)!).single['status'],
+        'paused',
+      );
+      expect(dao.insertCount, 0);
+      expect(await service.resumeTask(added.id), isTrue);
+      expect(starts, 1);
+      expect(background.released, isEmpty);
+      eventBus.fire(
+        DownloadStatusChangedEvent(
+          taskId: added.id,
+          status: DownloadStatus.cancelled,
+        ),
+      );
+      first.complete(null);
+      await _waitFor(() => background.released.length == 2);
+      expect(engine.startedTaskIds, [added.id, added.id]);
+      expect(dao.insertCount, 1);
+      expect(
+        (await dao.getAllDownloadHistory()).single.status,
+        DownloadStatus.completed,
+      );
+      expect(prefs.getString(incompleteTasksKey), isNull);
+    },
+  );
+
+  test('pausing a queued job does not start or record it', () async {
+    SharedPreferences.setMockInitialValues({'max_concurrent_downloads': 1});
+    final engine = FakeYtDlpService();
+    final dao = FakeDownloadHistoryDao();
+    final service = DownloadService(
+      ytDlpService: engine,
+      historyService: HistoryService(dao),
+      notificationService: FakeNotificationService(),
+    );
+    addTearDown(service.dispose);
+    final first = await service.addTask(url: 'https://example.com/first');
+    final next = await service.addTask(url: 'https://example.com/queued');
+    expect(await service.pauseTask(next.id), isTrue);
+    expect(service.getQueuedTasks(), isEmpty);
+    expect(await service.cancelTask(next.id), isTrue);
+    expect(service.getAllTasks().single.id, first.id);
+    expect(engine.startedTaskIds, [first.id]);
+    expect(dao.insertCount, 0);
+  });
+
+  test('network retries reuse the task and write one success', () async {
+    var attempts = 0;
+    final engine = FakeYtDlpService(
+      onStart: (task) async {
+        if (++attempts == 1) {
+          eventBus.fire(
+            DownloadErrorEvent(
+              taskId: task.id,
+              error: 'Connection reset by peer',
+            ),
+          );
+          await Future<void>.delayed(Duration.zero);
+          return null;
+        }
+        if (attempts == 2) throw const DownloadEngineFailure('HTTP Error 503');
+        return '/downloads/recovered.mp4';
+      },
+    );
+    final background = FakeBackgroundDownloadService();
+    final dao = FakeDownloadHistoryDao();
+    final notifications = FakeNotificationService();
+    final service = DownloadService(
+      ytDlpService: engine,
+      historyService: HistoryService(dao),
+      notificationService: notifications,
+      backgroundDownloadService: background,
+      retryDelay: Duration.zero,
+    );
+    addTearDown(service.dispose);
+    final added = await service.addTask(url: 'https://example.com/recover');
+    await _waitFor(() => background.released.isNotEmpty);
+    expect(engine.startedTaskIds, List.filled(3, added.id));
+    expect(background.acquired, [added.id]);
+    expect(dao.insertCount, 1);
+    expect(notifications.errorTaskIds, isEmpty);
+    expect(notifications.completedTaskIds, [added.id]);
+  });
+
+  for (final failure in ['HTTP Error 403', 'Connection timed out']) {
+    test('retry budget for $failure', () async {
+      final engine = FakeYtDlpService(
+        onStart: (_) => throw DownloadEngineFailure(failure),
+      );
+      final dao = FakeDownloadHistoryDao();
+      final service = DownloadService(
+        ytDlpService: engine,
+        historyService: HistoryService(dao),
+        notificationService: FakeNotificationService(),
+        messages: () => AppLocalizations(const Locale('en')),
+        retryDelay: Duration.zero,
+      );
+      addTearDown(service.dispose);
+      await service.addTask(url: 'https://example.com/error');
+      await _waitFor(() => dao.insertCount > 0);
+      expect(engine.startedTaskIds, hasLength(failure.contains('403') ? 1 : 3));
+      expect(
+        (await dao.getAllDownloadHistory()).single.error,
+        'Download Failed: $failure',
+      );
+    });
+  }
+
+  test(
+    'cancel during backoff interrupts the wait and prevents a retry',
+    () async {
+      final background = FakeBackgroundDownloadService();
+      final engine = FakeYtDlpService(
+        onStart: (_) => throw const DownloadEngineFailure('timeout'),
+      );
+      final service = DownloadService(
+        ytDlpService: engine,
+        historyService: HistoryService(FakeDownloadHistoryDao()),
+        notificationService: FakeNotificationService(),
+        backgroundDownloadService: background,
+      );
+      addTearDown(service.dispose);
+      final added = await service.addTask(url: 'https://example.com/offline');
+      await _waitFor(
+        () => service.getAllTasks().single.status == DownloadStatus.retrying,
+      );
+      expect(await service.cancelTask(added.id), isTrue);
+      await _waitFor(() => background.released.isNotEmpty);
+      expect(engine.startedTaskIds, [added.id]);
+      expect(service.getAllTasks(), isEmpty);
+    },
+  );
+
+  test(
     'completion event and returned output path produce one history row',
     () async {
+      final notifications = FakeNotificationService();
+      final background = FakeBackgroundDownloadService();
       final ytDlp = FakeYtDlpService(
         onStart: (task) {
           eventBus.fire(
@@ -109,20 +299,21 @@ void main() {
       final service = DownloadService(
         ytDlpService: ytDlp,
         historyService: historyService,
-        notificationService: FakeNotificationService(),
+        notificationService: notifications,
+        backgroundDownloadService: background,
       );
+      addTearDown(service.dispose);
 
-      await service.addTask(
+      final added = await service.addTask(
         url: 'https://example.com/video/clip',
         title: 'Clip',
       );
 
-      await _waitFor(() async {
-        final history = await dao.getAllDownloadHistory();
-        return history.isNotEmpty && history.single.savedFileName != null;
-      });
+      await _waitFor(() => background.released.contains(added.id));
 
       final history = await dao.getAllDownloadHistory();
+      expect(dao.insertCount, 1);
+      expect(notifications.completedTaskIds, [added.id]);
       expect(history, hasLength(1));
       expect(history.single.status, DownloadStatus.completed);
       expect(
@@ -167,44 +358,72 @@ void main() {
   test(
     'missing output path corrects a premature completion event to error',
     () async {
+      final notifications = FakeNotificationService();
+      final background = FakeBackgroundDownloadService();
+      final output = Completer<String?>();
       final ytDlp = FakeYtDlpService(
-        onStart: (task) async {
+        onStart: (task) {
           eventBus.fire(
             DownloadStatusChangedEvent(
               taskId: task.id,
               status: DownloadStatus.completed,
             ),
           );
-          await Future<void>.delayed(Duration.zero);
-          return null;
+          return output.future;
         },
       );
       final dao = FakeDownloadHistoryDao();
       final service = DownloadService(
         ytDlpService: ytDlp,
         historyService: HistoryService(dao),
-        notificationService: FakeNotificationService(),
+        notificationService: notifications,
+        backgroundDownloadService: background,
       );
+      addTearDown(service.dispose);
 
       final added = await service.addTask(
         url: 'https://example.com/video/missing-output',
         title: 'Missing output',
       );
 
-      await _waitFor(() async {
-        final history = await dao.getAllDownloadHistory();
-        return history.isNotEmpty &&
-            history.single.status == DownloadStatus.error;
-      });
+      await _waitFor(() => service.getActiveTasks().isEmpty);
+      expect(notifications.completedTaskIds, isEmpty);
+      expect(service.getAllTasks().single.status, DownloadStatus.processing);
+      expect(dao.insertCount, 0);
+      output.complete(null);
+      await _waitFor(() => background.released.contains(added.id));
 
       final history = await dao.getAllDownloadHistory();
+      expect(service.getAllTasks(), isEmpty);
+      expect(dao.insertCount, 1);
+      expect(notifications.errorTaskIds, [added.id]);
       expect(history, hasLength(1));
       expect(history.single.id, added.id);
       expect(history.single.status, DownloadStatus.error);
       expect(history.single.error, '下载进程结束但没有返回输出文件');
-      service.dispose();
     },
   );
+
+  test('blank output fails without a completion event', () async {
+    final notifications = FakeNotificationService();
+    final background = FakeBackgroundDownloadService();
+    final dao = FakeDownloadHistoryDao();
+    final service = DownloadService(
+      ytDlpService: FakeYtDlpService(onStart: (_) => '  '),
+      historyService: HistoryService(dao),
+      notificationService: notifications,
+      backgroundDownloadService: background,
+    );
+    addTearDown(service.dispose);
+    final added = await service.addTask(url: 'https://example.com/blank');
+    await _waitFor(() => background.released.contains(added.id));
+    expect(notifications.completedTaskIds, isEmpty);
+    expect(notifications.errorTaskIds, [added.id]);
+    expect(
+      (await dao.getAllDownloadHistory()).single.status,
+      DownloadStatus.error,
+    );
+  });
 
   test(
     'cancelled event releases slot and starts the next queued task',
@@ -479,14 +698,65 @@ void main() {
     await _waitFor(() => background.acquired.contains(added.id));
     output.complete('/downloads/VidBee_History.mp4');
     await _waitFor(() => savingHistory);
-    await Future<void>.delayed(const Duration(milliseconds: 150));
     expect(background.released, isEmpty);
+    final prefs = await SharedPreferences.getInstance();
+    final snapshot = prefs.getString(incompleteTasksKey);
     historyWrite.complete();
     await _waitFor(() => background.released.contains(added.id));
     expect(
       (await dao.getAllDownloadHistory()).single.status,
       DownloadStatus.completed,
     );
+    expect(prefs.getString(incompleteTasksKey), isNull);
+    expect(snapshot, isNotNull);
+
+    SharedPreferences.setMockInitialValues({incompleteTasksKey: snapshot!});
+    final restartedDao = FakeDownloadHistoryDao();
+    final restarted = DownloadService(
+      ytDlpService: FakeYtDlpService(),
+      historyService: HistoryService(restartedDao),
+      notificationService: FakeNotificationService(),
+    );
+    addTearDown(restarted.dispose);
+    await restarted.initialize();
+    final recovered = (await restartedDao.getAllDownloadHistory()).single;
+    expect(recovered.id, added.id);
+    expect(recovered.status, DownloadStatus.completed);
+    expect(recovered.downloadPath, '/downloads/VidBee_History.mp4');
+    expect(restarted.getAllTasks(), isEmpty);
+    expect(
+      (await SharedPreferences.getInstance()).getString(incompleteTasksKey),
+      isNull,
+    );
+  });
+
+  test('history write failure can be recovered on the next launch', () async {
+    final background = FakeBackgroundDownloadService();
+    final dao = FakeDownloadHistoryDao(
+      beforeInsert: () async => throw StateError('history unavailable'),
+    );
+    final service = DownloadService(
+      ytDlpService: FakeYtDlpService(
+        onStart: (_) => '/downloads/VidBee_Retry.mp4',
+      ),
+      historyService: HistoryService(dao),
+      notificationService: FakeNotificationService(),
+      backgroundDownloadService: background,
+    );
+    final added = await service.addTask(url: 'https://example.com/retry');
+    await _waitFor(() => background.released.contains(added.id));
+    service.dispose();
+
+    final restartedDao = FakeDownloadHistoryDao();
+    final restarted = DownloadService(
+      ytDlpService: FakeYtDlpService(),
+      historyService: HistoryService(restartedDao),
+      notificationService: FakeNotificationService(),
+    );
+    addTearDown(restarted.dispose);
+    await restarted.initialize();
+    expect((await restartedDao.getAllDownloadHistory()).single.id, added.id);
+    expect(restarted.getAllTasks(), isEmpty);
   });
 
   test('download exceptions release background protection', () async {
@@ -576,10 +846,12 @@ void main() {
       final output = Completer<String?>();
       final background = FakeBackgroundDownloadService();
       final ytDlp = FakeYtDlpService(onStart: (_) => output.future);
+      final dao = FakeDownloadHistoryDao();
+      final notifications = FakeNotificationService();
       final service = DownloadService(
         ytDlpService: ytDlp,
-        historyService: HistoryService(FakeDownloadHistoryDao()),
-        notificationService: FakeNotificationService(),
+        historyService: HistoryService(dao),
+        notificationService: notifications,
         backgroundDownloadService: background,
       );
       addTearDown(service.dispose);
@@ -589,8 +861,46 @@ void main() {
       await _waitFor(() => ytDlp.startedTaskIds.contains(added.id));
       expect(await service.cancelTask(added.id), isTrue);
       expect(background.released, isEmpty);
-      output.complete(null);
+      output.complete('/downloads/VidBee_Late.mp4');
       await _waitFor(() => background.released.contains(added.id));
+      final history = (await dao.getAllDownloadHistory()).single;
+      expect(history.status, DownloadStatus.cancelled);
+      expect(history.savedFileName, isNull);
+      expect(notifications.cancelledTaskIds, [added.id]);
+      expect(notifications.completedTaskIds, isEmpty);
+    },
+  );
+
+  test(
+    'timeout does not fail completed work waiting for media scanning',
+    () async {
+      final output = Completer<String?>();
+      final background = FakeBackgroundDownloadService();
+      final dao = FakeDownloadHistoryDao();
+      final ytDlp = FakeYtDlpService(onStart: (_) => output.future);
+      final service = DownloadService(
+        ytDlpService: ytDlp,
+        historyService: HistoryService(dao),
+        notificationService: FakeNotificationService(),
+        backgroundDownloadService: background,
+      );
+      addTearDown(service.dispose);
+      final added = await service.addTask(url: 'https://example.com/scanning');
+      await _waitFor(() => ytDlp.startedTaskIds.contains(added.id));
+      eventBus.fire(
+        DownloadStatusChangedEvent(
+          taskId: added.id,
+          status: DownloadStatus.completed,
+        ),
+      );
+      await _waitFor(() => service.getActiveTasks().isEmpty);
+      background.timeoutController.add(null);
+      await Future<void>.delayed(Duration.zero);
+      output.complete('/downloads/VidBee_Scanned.mp4');
+      await _waitFor(() => background.released.contains(added.id));
+      final history = (await dao.getAllDownloadHistory()).single;
+      expect(history.status, DownloadStatus.completed);
+      expect(history.savedFileName, 'VidBee_Scanned.mp4');
     },
   );
 
@@ -693,6 +1003,8 @@ class FakeYtDlpService implements YtDlpService {
 class FakeNotificationService implements NotificationService {
   final List<int> progressUpdates = [];
   final List<String> cancelledTaskIds = [];
+  final List<String> completedTaskIds = [];
+  final List<String> errorTaskIds = [];
 
   @override
   Future<void> initialize() async {}
@@ -701,14 +1013,18 @@ class FakeNotificationService implements NotificationService {
   Future<void> showDownloadComplete({
     required String taskId,
     required String title,
-  }) async {}
+  }) async {
+    completedTaskIds.add(taskId);
+  }
 
   @override
   Future<void> showDownloadError({
     required String taskId,
     required String title,
     required String error,
-  }) async {}
+  }) async {
+    errorTaskIds.add(taskId);
+  }
 
   @override
   Future<void> showDownloadProgress({
@@ -735,9 +1051,11 @@ class FakeDownloadHistoryDao implements DownloadHistoryDao {
 
   final Future<void> Function()? beforeInsert;
   final Map<String, DownloadTask> _history = {};
+  int insertCount = 0;
 
   @override
   Future<int> insertDownloadHistory(DownloadTask task) async {
+    insertCount++;
     await beforeInsert?.call();
     _history[task.id] = task;
     return 1;

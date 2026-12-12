@@ -1,44 +1,64 @@
 name: Flutter Build Signed Release
 
 on:
+  push:
+    branches: [main]
+  pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+env:
+  FLUTTER_VERSION: '3.44.0'
+
 jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - run: flutter pub get --enforce-lockfile
+      - run: flutter analyze --no-pub
+      - run: flutter test --no-pub --concurrency=2
+
   build:
-    runs-on: windows-latest
+    if: github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     permissions:
       contents: write
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.x'
-          channel: 'stable'
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
           cache: true
 
       - name: Install dependencies
-        run: flutter pub get
-
-      - name: Decode keystore
-        run: |
-          echo "${{ secrets.ANDROID_KEYSTORE }}" > keystore.b64
-          certutil -decode keystore.b64 android/app/my-release-key.jks
-
-      - name: Create key.properties
-        run: |
-          echo "storePassword=${{ secrets.ANDROID_KEYSTORE_PASSWORD }}" > android/key.properties
-          echo "keyPassword=${{ secrets.ANDROID_KEY_PASSWORD }}" >> android/key.properties
-          echo "keyAlias=${{ secrets.ANDROID_KEY_ALIAS }}" >> android/key.properties
-          echo "storeFile=my-release-key.jks" >> android/key.properties
+        run: flutter pub get --enforce-lockfile
 
       - name: Resolve version from tag
         if: startsWith(github.ref, 'refs/tags/')
         shell: bash
         run: |
           NAME="${GITHUB_REF_NAME#v}"
+          [[ "$NAME" =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}(\.[1-9])?$ ]]
           IFS='.' read -r Y M D N <<< "$NAME"
           N="${N:-1}"
           NUMBER=$(printf '%02d%02d%02d%d' "$((10#$Y % 100))" "$((10#$M))" "$((10#$D))" "$((10#$N))")
@@ -48,18 +68,38 @@ jobs:
 
       - name: Build release APKs
         shell: bash
+        env:
+          ANDROID_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: |
+          set -euo pipefail
+          umask 077
+          trap 'rm -f android/key.properties android/app/my-release-key.jks' EXIT
+          printf '%s' "${ANDROID_KEYSTORE:?}" | base64 --decode > android/app/my-release-key.jks
+          {
+            printf 'storePassword=%s\n' "${ANDROID_KEYSTORE_PASSWORD:?}"
+            printf 'keyPassword=%s\n' "${ANDROID_KEY_PASSWORD:?}"
+            printf 'keyAlias=%s\n' "${ANDROID_KEY_ALIAS:?}"
+            printf 'storeFile=my-release-key.jks\n'
+          } > android/key.properties
+          unset ANDROID_KEYSTORE ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_PASSWORD ANDROID_KEY_ALIAS
           if [ -n "${BUILD_NAME:-}" ]; then
-            flutter build apk --release --split-per-abi --build-name="$BUILD_NAME" --build-number="$BUILD_NUMBER"
+            flutter build apk --no-pub --release --split-per-abi --build-name="$BUILD_NAME" --build-number="$BUILD_NUMBER"
           else
-            flutter build apk --release --split-per-abi
+            flutter build apk --no-pub --release --split-per-abi
           fi
 
+      - name: Verify upgrade compatibility with v2026.11.22
+        run: bash tool/verify_release_apks.sh build/app/outputs/flutter-apk
+
       - name: Upload APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: release-apk
-          path: build/app/outputs/flutter-apk/*.apk
+          path: build/app/outputs/flutter-apk/*-release.apk
+          if-no-files-found: error
 
       - name: Extract release notes from tag commit
         if: startsWith(github.ref, 'refs/tags/')
@@ -69,11 +109,9 @@ jobs:
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v1
-        with:
-          files: build/app/outputs/flutter-apk/*.apk
-          name: VidBee_Flutter ${{ github.ref_name }}
-          draft: false
-          prerelease: false
-          body_path: release_notes.md
-          generate_release_notes: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" build/app/outputs/flutter-apk/*-release.apk \
+            --verify-tag --title "VidBee_Flutter $GITHUB_REF_NAME" \
+            --notes-file release_notes.md --generate-notes

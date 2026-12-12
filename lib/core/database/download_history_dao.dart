@@ -5,10 +5,34 @@ import 'app_database.dart';
 
 part 'download_history_dao.g.dart';
 
+typedef DownloadHistoryCursor = ({int downloadedAt, String id});
+typedef DownloadHistoryPage = ({
+  List<DownloadTask> tasks,
+  DownloadHistoryCursor? nextCursor,
+});
+
+abstract interface class PaginatedDownloadHistoryDao {
+  Future<DownloadHistoryPage> getDownloadHistoryPage({
+    required int limit,
+    DownloadHistoryCursor? before,
+  });
+
+  Future<bool> hasDownloadHistory(String id);
+
+  Future<bool> updateDownloadHistorySavedFile(
+    String id,
+    String downloadPath,
+    String savedFileName, {
+    int? fileSize,
+  });
+}
+
 @DriftAccessor(tables: [DownloadHistory])
 class DownloadHistoryDao extends DatabaseAccessor<AppDatabase>
     with _$DownloadHistoryDaoMixin {
-  DownloadHistoryDao(super.db);
+  factory DownloadHistoryDao(AppDatabase db) = _SqliteDownloadHistoryDao;
+
+  DownloadHistoryDao._(super.db);
 
   Future<int> insertDownloadHistory(DownloadTask task) async {
     final now = DateTime.now().millisecondsSinceEpoch;
@@ -55,7 +79,10 @@ class DownloadHistoryDao extends DatabaseAccessor<AppDatabase>
 
   Future<List<DownloadTask>> getAllDownloadHistory() async {
     final query = select(downloadHistory)
-      ..orderBy([(t) => OrderingTerm.desc(t.downloadedAt)]);
+      ..orderBy([
+        (table) => OrderingTerm.desc(table.downloadedAt),
+        (table) => OrderingTerm.desc(table.id),
+      ]);
     final rows = await query.get();
     return _mapRowsSafely(rows);
   }
@@ -119,8 +146,12 @@ class DownloadHistoryDao extends DatabaseAccessor<AppDatabase>
       completedAt: (row.completedAt != null && row.completedAt! > 0)
           ? row.completedAt
           : null,
-      duration: (row.duration != null && row.duration! > 0) ? row.duration : null,
-      fileSize: (row.fileSize != null && row.fileSize! > 0) ? row.fileSize : null,
+      duration: (row.duration != null && row.duration! > 0)
+          ? row.duration
+          : null,
+      fileSize: (row.fileSize != null && row.fileSize! > 0)
+          ? row.fileSize
+          : null,
       downloadPath: row.downloadPath,
       savedFileName: row.savedFileName,
       error: row.error,
@@ -159,5 +190,71 @@ class DownloadHistoryDao extends DatabaseAccessor<AppDatabase>
     } catch (_) {
       return null;
     }
+  }
+}
+
+class _SqliteDownloadHistoryDao extends DownloadHistoryDao
+    implements PaginatedDownloadHistoryDao {
+  _SqliteDownloadHistoryDao(super.db) : super._();
+
+  @override
+  Future<DownloadHistoryPage> getDownloadHistoryPage({
+    required int limit,
+    DownloadHistoryCursor? before,
+  }) async {
+    RangeError.checkValueInInterval(limit, 1, 0x7ffffffe, 'limit');
+    final query = select(downloadHistory)
+      ..orderBy([
+        (table) => OrderingTerm.desc(table.downloadedAt),
+        (table) => OrderingTerm.desc(table.id),
+      ])
+      ..limit(limit + 1);
+    if (before != null) {
+      query.where(
+        (table) =>
+            table.downloadedAt.isSmallerOrEqualValue(before.downloadedAt) &
+            (table.downloadedAt.isSmallerThanValue(before.downloadedAt) |
+                table.id.isSmallerThanValue(before.id)),
+      );
+    }
+    final rows = await query.get();
+    final hasMore = rows.length > limit;
+    if (hasMore) rows.removeLast();
+
+    return (
+      tasks: _mapRowsSafely(rows),
+      nextCursor: hasMore
+          ? (downloadedAt: rows.last.downloadedAt, id: rows.last.id)
+          : null,
+    );
+  }
+
+  @override
+  Future<bool> hasDownloadHistory(String id) async {
+    final query = selectOnly(downloadHistory)
+      ..addColumns([downloadHistory.id])
+      ..where(downloadHistory.id.equals(id));
+    return await query.getSingleOrNull() != null;
+  }
+
+  @override
+  Future<bool> updateDownloadHistorySavedFile(
+    String id,
+    String downloadPath,
+    String savedFileName, {
+    int? fileSize,
+  }) async {
+    final query = update(downloadHistory)
+      ..where((table) => table.id.equals(id));
+    final count = await query.write(
+      DownloadHistoryCompanion(
+        downloadPath: Value(downloadPath),
+        savedFileName: Value(savedFileName),
+        fileSize: fileSize != null && fileSize > 0
+            ? Value(fileSize)
+            : const Value.absent(),
+      ),
+    );
+    return count > 0;
   }
 }

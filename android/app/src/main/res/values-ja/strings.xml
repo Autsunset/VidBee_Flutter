@@ -1,0 +1,5 @@
+<resources>
+    <string name="background_download_channel">バックグラウンドダウンロード</string>
+    <string name="background_download_title">VidBee でダウンロード中</string>
+    <string name="background_download_text">メディアをダウンロード・結合しています。別のアプリに切り替えられます。</string>
+</resources>

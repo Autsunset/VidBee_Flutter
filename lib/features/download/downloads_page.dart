@@ -23,6 +23,8 @@ class DownloadsPage extends ConsumerStatefulWidget {
 class _DownloadsPageState extends ConsumerState<DownloadsPage> {
   StreamSubscription? _taskUpdateSubscription;
   Timer? _progressRefreshTimer;
+  final _progress = <String, ValueNotifier<DownloadProgress?>>{};
+  final _pendingProgress = <String, DownloadProgress?>{};
   final _scrollController = ScrollController();
 
   @override
@@ -36,6 +38,9 @@ class _DownloadsPageState extends ConsumerState<DownloadsPage> {
   void dispose() {
     _taskUpdateSubscription?.cancel();
     _progressRefreshTimer?.cancel();
+    for (final notifier in _progress.values) {
+      notifier.dispose();
+    }
     _scrollController.dispose();
     super.dispose();
   }
@@ -50,10 +55,10 @@ class _DownloadsPageState extends ConsumerState<DownloadsPage> {
     _taskUpdateSubscription = eventBus.on<TaskUpdatedEvent>().listen((event) {
       // 下载进度事件触发非常频繁；对其做节流，避免每帧重建整个列表。
       // 状态转换（开始/完成/错误/取消）则立即刷新。
-      if (event.task.status == DownloadStatus.downloading) {
+      if (event.progressOnly) {
+        _pendingProgress[event.task.id] = event.task.progress;
         _scheduleProgressRefresh();
       } else {
-        _progressRefreshTimer?.cancel();
         _refreshTasks();
       }
     });
@@ -62,14 +67,45 @@ class _DownloadsPageState extends ConsumerState<DownloadsPage> {
   void _scheduleProgressRefresh() {
     if (_progressRefreshTimer?.isActive ?? false) return;
     _progressRefreshTimer = Timer(const Duration(milliseconds: 300), () {
-      if (mounted) _refreshTasks();
+      if (!mounted) return;
+      for (final entry in _pendingProgress.entries) {
+        _progress[entry.key]?.value = entry.value;
+      }
+      _pendingProgress.clear();
     });
   }
 
   void _refreshTasks() {
     final downloadService = ref.read(downloadServiceProvider);
     final tasks = downloadService.getAllTasks();
+    _pendingProgress.clear();
+    final ids = tasks.map((task) => task.id).toSet();
+    _progress.removeWhere((id, notifier) {
+      if (ids.contains(id)) return false;
+      notifier.dispose();
+      return true;
+    });
+    for (final task in tasks) {
+      _progress.putIfAbsent(task.id, () => ValueNotifier(task.progress)).value =
+          task.progress;
+    }
     ref.read(downloadTasksProvider.notifier).state = tasks;
+  }
+
+  Widget _taskCard(DownloadTask task, AppLocalizations loc) {
+    final service = ref.read(downloadServiceProvider);
+    return DownloadTaskCard(
+      key: ValueKey(task.id),
+      task: task,
+      progress: _progress.putIfAbsent(
+        task.id,
+        () => ValueNotifier(task.progress),
+      ),
+      onCancel: () => _controlTask(service.cancelTask(task.id)),
+      onPause: () => _controlTask(service.pauseTask(task.id)),
+      onResume: () => _controlTask(service.resumeTask(task.id)),
+      loc: loc,
+    );
   }
 
   @override
@@ -77,6 +113,20 @@ class _DownloadsPageState extends ConsumerState<DownloadsPage> {
     final tasks = ref.watch(downloadTasksProvider);
     final loc = AppLocalizations.of(context)!;
     final isGlass = AppTheme.isLiquidGlass(context);
+    final canStartQueue =
+        tasks.any((task) => task.status == DownloadStatus.pending) &&
+        tasks.every(
+          (task) =>
+              task.status == DownloadStatus.pending ||
+              task.status == DownloadStatus.paused,
+        );
+    final startQueue = FilledButton.tonalIcon(
+      onPressed: () => _controlTask(
+        ref.read(downloadServiceProvider).startQueue().then((_) => true),
+      ),
+      icon: const Icon(Icons.play_arrow_rounded),
+      label: Text(loc.startQueue),
+    );
 
     if (isGlass) {
       final activeCount = tasks
@@ -141,6 +191,11 @@ class _DownloadsPageState extends ConsumerState<DownloadsPage> {
                           ),
                         ),
                 ),
+                if (canStartQueue)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(24, 12, 24, 0),
+                    child: startQueue,
+                  ),
                 if (tasks.isEmpty)
                   Padding(
                     padding: const EdgeInsets.fromLTRB(30, 24, 30, 0),
@@ -178,12 +233,7 @@ class _DownloadsPageState extends ConsumerState<DownloadsPage> {
           final task = tasks[index - 1];
           return Padding(
             padding: const EdgeInsets.symmetric(horizontal: 24),
-            child: DownloadTaskCard(
-              key: ValueKey(task.id),
-              task: task,
-              onCancel: () => _cancelTask(task.id),
-              loc: loc,
-            ),
+            child: _taskCard(task, loc),
           );
         },
       );
@@ -197,13 +247,16 @@ class _DownloadsPageState extends ConsumerState<DownloadsPage> {
       key: const PageStorageKey('downloads-list'),
       controller: _scrollController,
       padding: const EdgeInsets.all(16),
-      itemCount: tasks.length,
-      itemBuilder: (context, index) => DownloadTaskCard(
-        key: ValueKey(tasks[index].id),
-        task: tasks[index],
-        onCancel: () => _cancelTask(tasks[index].id),
-        loc: loc,
-      ),
+      itemCount: tasks.length + (canStartQueue ? 1 : 0),
+      itemBuilder: (context, index) {
+        if (canStartQueue && index == 0) {
+          return Padding(
+            padding: const EdgeInsets.only(bottom: 12),
+            child: startQueue,
+          );
+        }
+        return _taskCard(tasks[canStartQueue ? index - 1 : index], loc);
+      },
     );
   }
 
@@ -231,22 +284,40 @@ class _DownloadsPageState extends ConsumerState<DownloadsPage> {
     );
   }
 
-  Future<void> _cancelTask(String taskId) async {
-    final downloadService = ref.read(downloadServiceProvider);
-    await downloadService.cancelTask(taskId);
+  Future<void> _controlTask(Future<bool> operation) async {
+    var success = false;
+    try {
+      success = await operation;
+    } catch (_) {
+      success = false;
+    }
+    if (!mounted) return;
+    if (!success) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(AppLocalizations.of(context)!.downloadControlFailed),
+        ),
+      );
+    }
     _refreshTasks();
   }
 }
 
 class DownloadTaskCard extends StatelessWidget {
   final DownloadTask task;
+  final ValueNotifier<DownloadProgress?> progress;
   final VoidCallback onCancel;
+  final VoidCallback onPause;
+  final VoidCallback onResume;
   final AppLocalizations loc;
 
   const DownloadTaskCard({
     super.key,
     required this.task,
+    required this.progress,
     required this.onCancel,
+    required this.onPause,
+    required this.onResume,
     required this.loc,
   });
 
@@ -296,45 +367,68 @@ class DownloadTaskCard extends StatelessWidget {
               ),
             ],
           ),
-          if (task.progress != null) ...[
-            const SizedBox(height: 12),
-            LinearProgressIndicator(
-              value: (task.progress!.percent / 100).clamp(0.0, 1.0),
-            ),
-            const SizedBox(height: 8),
-            Wrap(
-              alignment: WrapAlignment.spaceBetween,
-              spacing: 16,
-              runSpacing: 4,
-              children: [
-                Text(
-                  '${task.progress!.percent.toStringAsFixed(1)}%',
-                  style: Theme.of(context).textTheme.bodySmall,
-                ),
-                if (task.progress!.currentSpeed != null)
-                  Text(
-                    task.progress!.currentSpeed!,
-                    style: Theme.of(context).textTheme.bodySmall,
+          ValueListenableBuilder<DownloadProgress?>(
+            valueListenable: progress,
+            builder: (context, current, _) {
+              if (current == null) return const SizedBox.shrink();
+              final style = Theme.of(context).textTheme.bodySmall;
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const SizedBox(height: 12),
+                  LinearProgressIndicator(
+                    value: (current.percent / 100).clamp(0.0, 1.0),
                   ),
-                if (task.progress!.eta != null)
-                  Text(
-                    'ETA: ${task.progress!.eta}',
-                    style: Theme.of(context).textTheme.bodySmall,
+                  const SizedBox(height: 8),
+                  Wrap(
+                    alignment: WrapAlignment.spaceBetween,
+                    spacing: 16,
+                    runSpacing: 4,
+                    children: [
+                      Text(
+                        '${current.percent.toStringAsFixed(1)}%',
+                        style: style,
+                      ),
+                      if (current.currentSpeed != null)
+                        Text(current.currentSpeed!, style: style),
+                      if (current.eta != null)
+                        Text(
+                          '${loc.timeRemaining}: ${current.eta}',
+                          style: style,
+                        ),
+                    ],
                   ),
-              ],
-            ),
-          ],
+                ],
+              );
+            },
+          ),
           if (task.status == DownloadStatus.downloading ||
-              task.status == DownloadStatus.pending)
+              task.status == DownloadStatus.pending ||
+              task.status == DownloadStatus.retrying ||
+              task.status == DownloadStatus.paused)
             Padding(
               padding: const EdgeInsets.only(top: 8),
-              child: Align(
-                alignment: Alignment.centerRight,
-                child: TextButton.icon(
-                  onPressed: onCancel,
-                  icon: const Icon(Icons.cancel_outlined),
-                  label: Text(loc.cancel),
-                ),
+              child: Wrap(
+                alignment: WrapAlignment.end,
+                children: [
+                  if (task.status == DownloadStatus.paused)
+                    TextButton.icon(
+                      onPressed: onResume,
+                      icon: const Icon(Icons.play_arrow),
+                      label: Text(loc.resume),
+                    )
+                  else
+                    TextButton.icon(
+                      onPressed: onPause,
+                      icon: const Icon(Icons.pause),
+                      label: Text(loc.pause),
+                    ),
+                  TextButton.icon(
+                    onPressed: onCancel,
+                    icon: const Icon(Icons.cancel_outlined),
+                    label: Text(loc.cancel),
+                  ),
+                ],
               ),
             ),
         ],

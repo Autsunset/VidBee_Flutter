@@ -25,8 +25,10 @@ class _AddUrlDialogState extends ConsumerState<AddUrlDialog> {
   late final _urlController = TextEditingController(text: widget.initialUrl);
   bool _isAudioOnly = false;
   bool _isLoading = false;
+  bool _isSubmitting = false;
   VideoInfo? _videoInfo;
   VideoFormat? _selectedFormat;
+  String _defaultVideoQuality = '1080p';
   final CookieService _cookieService = CookieService();
   // 解析完成后缓存当前域名是否已有 Cookie，避免在格式列表中对每个 chip 反复异步查询
   bool _hasCookieForDomain = false;
@@ -57,6 +59,7 @@ class _AddUrlDialogState extends ConsumerState<AddUrlDialog> {
             children: [
               TextField(
                 controller: _urlController,
+                onChanged: (_) => _invalidateParsedResultIfNeeded(),
                 decoration: InputDecoration(
                   hintText: loc.pasteUrl,
                   border: isGlass ? null : const OutlineInputBorder(),
@@ -64,17 +67,18 @@ class _AddUrlDialogState extends ConsumerState<AddUrlDialog> {
                 ),
                 autofocus: widget.initialUrl == null,
                 maxLines: null,
-                enabled: !_isLoading,
+                enabled: !_isLoading && !_isSubmitting,
               ),
               const SizedBox(height: 16),
               SwitchListTile(
                 title: Text(loc.audioOnly),
                 value: _isAudioOnly,
-                onChanged: _isLoading
+                onChanged: _isLoading || _isSubmitting
                     ? null
                     : (value) {
                         setState(() {
                           _isAudioOnly = value;
+                          _selectedFormat = _pickDefaultFormat();
                         });
                       },
               ),
@@ -104,7 +108,9 @@ class _AddUrlDialogState extends ConsumerState<AddUrlDialog> {
       ),
       actions: [
         TextButton(
-          onPressed: _isLoading ? null : () => Navigator.of(context).pop(),
+          onPressed: _isLoading || _isSubmitting
+              ? null
+              : () => Navigator.of(context).pop(),
           child: Text(loc.cancel),
         ),
         if (videoInfo == null)
@@ -120,7 +126,7 @@ class _AddUrlDialogState extends ConsumerState<AddUrlDialog> {
           )
         else
           FilledButton(
-            onPressed: _isLoading
+            onPressed: _isLoading || _isSubmitting
                 ? null
                 : () => _startDownload(videoInfo, _selectedFormat),
             child: Text(loc.download),
@@ -190,20 +196,13 @@ class _AddUrlDialogState extends ConsumerState<AddUrlDialog> {
     VideoInfo videoInfo,
     VideoFormat? selectedFormat,
   ) {
-    final formats = _isAudioOnly
-        ? videoInfo.bestAudioFormats
-        : videoInfo.bestVideoFormats;
+    final formats = _formatsForMode(videoInfo);
 
     if (formats.isEmpty) {
       return Text(AppLocalizations.of(context)!.noAvailableFormat);
     }
 
-    final url = resolveDownloadUrl(
-      parsedUrl: _parsedUrl,
-      webpageUrl: videoInfo.webpageUrl,
-      inputText: _urlController.text,
-    );
-    final domain = _cookieService.extractDomain(url);
+    final isBilibili = _isBilibili;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -221,10 +220,9 @@ class _AddUrlDialogState extends ConsumerState<AddUrlDialog> {
           children: formats.asMap().entries.map((entry) {
             final index = entry.key;
             final format = entry.value;
-            final isSelected = selectedFormat?.formatId == format.formatId;
+            final isSelected = selectedFormat == format;
             // 对于 Bilibili，只有第一个（最高质量）格式需要登录
-            final requiresLogin =
-                _cookieService.isBilibiliDomain(domain) && index == 0;
+            final requiresLogin = isBilibili && index == 0;
             final isDisabled = requiresLogin && !_hasCookieForDomain;
 
             return FilterChip(
@@ -245,7 +243,7 @@ class _AddUrlDialogState extends ConsumerState<AddUrlDialog> {
                 ],
               ),
               selected: isSelected,
-              onSelected: isDisabled
+              onSelected: isDisabled || _isSubmitting
                   ? null
                   : (selected) {
                       if (selected) {
@@ -255,7 +253,7 @@ class _AddUrlDialogState extends ConsumerState<AddUrlDialog> {
             );
           }).toList(),
         ),
-        if (!_hasCookieForDomain && _cookieService.isBilibiliDomain(domain))
+        if (!_hasCookieForDomain && isBilibili)
           Padding(
             padding: const EdgeInsets.only(top: 8),
             child: Text(
@@ -280,7 +278,7 @@ class _AddUrlDialogState extends ConsumerState<AddUrlDialog> {
       } else if (format.formatNote != null) {
         parts.add(format.formatNote!);
       } else {
-        parts.add('音频');
+        parts.add(AppLocalizations.of(context)!.audio);
       }
     } else {
       // 视频格式：显示分辨率和比特率
@@ -322,6 +320,25 @@ class _AddUrlDialogState extends ConsumerState<AddUrlDialog> {
     return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(1)} GB';
   }
 
+  bool _canUseParsedUrl(String parsedUrl) {
+    final inputUrl = normalizeVideoUrl(_urlController.text);
+    return inputUrl.isEmpty || inputUrl == parsedUrl;
+  }
+
+  void _invalidateParsedResultIfNeeded() {
+    final parsedUrl = _parsedUrl;
+    if (parsedUrl != null && !_canUseParsedUrl(parsedUrl)) {
+      setState(_clearParsedResult);
+    }
+  }
+
+  void _clearParsedResult() {
+    _videoInfo = null;
+    _selectedFormat = null;
+    _parsedUrl = null;
+    _hasCookieForDomain = false;
+  }
+
   Future<void> _parseUrl() async {
     var url = _urlController.text.trim();
     if (url.isEmpty) return;
@@ -346,10 +363,7 @@ class _AddUrlDialogState extends ConsumerState<AddUrlDialog> {
 
     setState(() {
       _isLoading = true;
-      _videoInfo = null;
-      _selectedFormat = null;
-      _parsedUrl = null;
-      _hasCookieForDomain = false;
+      _clearParsedResult();
     });
 
     final ytDlpService = ref.read(ytDlpServiceProvider);
@@ -373,23 +387,18 @@ class _AddUrlDialogState extends ConsumerState<AddUrlDialog> {
     }
 
     if (mounted) {
+      if (!_canUseParsedUrl(url)) {
+        setState(() => _isLoading = false);
+        return;
+      }
       setState(() {
         _isLoading = false;
         _videoInfo = videoInfo;
         _hasCookieForDomain = domainHasCookie;
         // 解析成功时锁定 URL；即使之后输入框被清空，下载仍用此 URL
         _parsedUrl = videoInfo != null ? url : null;
-        if (videoInfo != null) {
-          // 根据默认质量设置预选格式
-          final formats = _isAudioOnly
-              ? videoInfo.bestAudioFormats
-              : videoInfo.bestVideoFormats;
-          if (formats.isNotEmpty) {
-            _selectedFormat = _isAudioOnly
-                ? formats.first
-                : _pickDefaultVideoFormat(formats, defaultVideoQuality);
-          }
-        }
+        _defaultVideoQuality = defaultVideoQuality;
+        _selectedFormat = _pickDefaultFormat();
       });
       if (videoInfo == null) {
         final hasCookie = await _cookieService.hasCookie(domain);
@@ -423,6 +432,28 @@ class _AddUrlDialogState extends ConsumerState<AddUrlDialog> {
     }
   }
 
+  bool get _isBilibili => _cookieService.isBilibiliDomain(
+    _cookieService.extractDomain(_parsedUrl ?? ''),
+  );
+
+  List<VideoFormat> _formatsForMode(VideoInfo videoInfo) =>
+      _isAudioOnly ? videoInfo.bestAudioFormats : videoInfo.bestVideoFormats;
+
+  VideoFormat? _pickDefaultFormat() {
+    final videoInfo = _videoInfo;
+    if (videoInfo == null) return null;
+
+    final formats = _formatsForMode(videoInfo);
+    final selectableFormats = _isBilibili && !_hasCookieForDomain
+        ? formats.skip(1).toList()
+        : formats;
+    if (selectableFormats.isEmpty) return null;
+
+    return _isAudioOnly
+        ? selectableFormats.first
+        : _pickDefaultVideoFormat(selectableFormats, _defaultVideoQuality);
+  }
+
   /// 根据默认视频质量设置，从已排序（从高到低）的格式列表中选择最合适的格式。
   /// 选择不超过目标高度的最高画质；若都高于目标，则退回到最低的一个，
   /// 'best' 或无法解析时直接用最高画质（列表首项）。
@@ -451,10 +482,35 @@ class _AddUrlDialogState extends ConsumerState<AddUrlDialog> {
     VideoInfo videoInfo,
     VideoFormat? selectedFormat,
   ) async {
+    if (_isSubmitting) return;
+    setState(() => _isSubmitting = true);
+    try {
+      await _enqueueDownload(videoInfo, selectedFormat);
+    } catch (error, stackTrace) {
+      AppLogger.error('提交下载失败', error, stackTrace);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(AppLocalizations.of(context)!.downloadFailed)),
+      );
+    } finally {
+      if (mounted) setState(() => _isSubmitting = false);
+    }
+  }
+
+  Future<void> _enqueueDownload(
+    VideoInfo videoInfo,
+    VideoFormat? selectedFormat,
+  ) async {
+    final isAudioOnly = _isAudioOnly;
     // 先检查是否有管理存储权限
     final hasPermission =
         await PermissionHelper.checkManageExternalStoragePermission();
-    if (!mounted) return;
+    if (!mounted ||
+        _videoInfo != videoInfo ||
+        _selectedFormat != selectedFormat ||
+        _isAudioOnly != isAudioOnly) {
+      return;
+    }
     if (!hasPermission) {
       final loc = AppLocalizations.of(context)!;
       // 如果没有权限，提示用户去设置
@@ -497,7 +553,7 @@ class _AddUrlDialogState extends ConsumerState<AddUrlDialog> {
 
     await downloadService.addTask(
       url: url,
-      type: _isAudioOnly ? DownloadType.audio : DownloadType.video,
+      type: isAudioOnly ? DownloadType.audio : DownloadType.video,
       selectedFormat: selectedFormat,
       title: videoInfo.title,
       thumbnail: videoInfo.thumbnail,
@@ -508,7 +564,7 @@ class _AddUrlDialogState extends ConsumerState<AddUrlDialog> {
       downloadPath: downloadPath,
     );
 
-    if (mounted) {
+    if (mounted && ModalRoute.of(context)?.isCurrent == true) {
       // 刷新任务列表
       ref.read(downloadTasksProvider.notifier).state = downloadService
           .getAllTasks();

@@ -5,6 +5,24 @@
 // 这里统一做"安全化后再比对"，避免标题含引号/emoji 时匹配失败，
 // 从而把模板路径写进历史记录。
 
+import 'dart:convert';
+
+String downloadOutputStem(String taskId, String? title) {
+  final safeTitle = sanitizeFilenameComponent(
+    title ?? '',
+  ).replaceAll(RegExp(r'[\x00-\x1f%]'), '_');
+  final buffer = StringBuffer();
+  var remainingBytes = 150;
+  for (final rune in safeTitle.runes) {
+    final character = String.fromCharCode(rune);
+    remainingBytes -= utf8.encode(character).length;
+    if (remainingBytes < 0) break;
+    buffer.write(character);
+  }
+  final id = taskId.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
+  return 'VidBee_${buffer.isEmpty ? 'media' : buffer.toString().trim()}_$id';
+}
+
 /// 判断路径是否仍是未展开的 yt-dlp 输出模板。
 bool isYtDlpTemplatePath(String? path) {
   if (path == null || path.isEmpty) return false;
@@ -67,14 +85,20 @@ String? matchDownloadedFileByTitle({
   final titleSan = sanitizeFilenameComponent(title ?? '');
   if (titleSan.isNotEmpty) {
     final matches = <String>[];
+    var longestMatch = 0;
     for (final path in vidbeePaths) {
       final name = fileNameFromPath(path);
       final stem = stripFileExtension(name).substring(filePrefix.length);
       final stemSan = sanitizeFilenameComponent(stem);
-      if (stemSan.isEmpty) continue;
-      if (_titleMatchesStem(titleSan, stemSan)) {
-        matches.add(path);
+      if (stemSan.length < longestMatch ||
+          !_titleMatchesStem(titleSan, stemSan)) {
+        continue;
       }
+      if (stemSan.length > longestMatch) {
+        matches.clear();
+        longestMatch = stemSan.length;
+      }
+      matches.add(path);
     }
     if (matches.isNotEmpty) {
       return _pickNewest(matches, modifiedMsByPath);
@@ -97,31 +121,10 @@ String? _pickNewest(List<String> paths, Map<String, int>? modifiedMsByPath) {
   return sorted.first;
 }
 
-/// 标题与文件名主体是否足够相似。
-///
-/// yt-dlp 可能截断过长标题，或微调空白，因此用双向 startsWith +
-/// 公共前缀长度兜底，而不是要求完全相等。
 bool _titleMatchesStem(String titleSan, String stemSan) {
+  if (stemSan.isEmpty) return false;
   if (titleSan == stemSan) return true;
-  if (stemSan.startsWith(titleSan) || titleSan.startsWith(stemSan)) {
-    return true;
-  }
-
-  final common = _commonPrefixLength(titleSan, stemSan);
-  // 至少 8 个字符的公共前缀，或覆盖较短一方的全部内容
-  final minLen = titleSan.length < stemSan.length
-      ? titleSan.length
-      : stemSan.length;
-  if (minLen == 0) return false;
-  if (common >= minLen) return true;
-  return common >= 8;
-}
-
-int _commonPrefixLength(String a, String b) {
-  final n = a.length < b.length ? a.length : b.length;
-  var i = 0;
-  while (i < n && a[i] == b[i]) {
-    i++;
-  }
-  return i;
+  if (stemSan.length < 8 || !titleSan.startsWith(stemSan)) return false;
+  final boundary = titleSan.substring(stemSan.length - 1, stemSan.length + 1);
+  return !RegExp(r'^\d\d$').hasMatch(boundary);
 }

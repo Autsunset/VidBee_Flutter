@@ -1,6 +1,8 @@
 import 'dart:async';
 
+import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:vidbee_flutter/core/database/app_database.dart';
 import 'package:vidbee_flutter/core/database/download_history_dao.dart';
 import 'package:vidbee_flutter/core/models/download_task.dart';
 import 'package:vidbee_flutter/core/services/history_service.dart';
@@ -125,6 +127,100 @@ void main() {
     await Future.wait([first, second]);
     expect(dao.readCount, 1);
   });
+
+  test('hasHistory also works with a DAO using the original methods', () async {
+    await service.initialize();
+    await dao.insertDownloadHistory(task('stored'));
+    expect(await service.hasHistory('stored'), isTrue);
+    await dao.deleteDownloadHistoryById('stored');
+    expect(await service.hasHistory('stored'), isFalse);
+  });
+
+  test('SQLite history loads one page and finds tasks outside it', () async {
+    final database = AppDatabase.forTesting(NativeDatabase.memory());
+    final sqliteDao = DownloadHistoryDao(database);
+    final sqliteService = HistoryService(sqliteDao);
+    addTearDown(() async {
+      sqliteService.dispose();
+      await database.close();
+    });
+    for (var index = 0; index < 65; index++) {
+      final id = 'video-${index.toString().padLeft(2, '0')}';
+      await sqliteDao.insertDownloadHistory(task(id));
+    }
+
+    final pagination = sqliteService as HistoryPagination;
+    await sqliteService.initialize();
+    expect(sqliteService.getHistory(), hasLength(30));
+    expect(sqliteService.getHistory().last.id, 'video-35');
+    expect(pagination.hasMoreHistory, isTrue);
+    expect(await sqliteService.hasHistory('video-00'), isTrue);
+    expect(await sqliteService.hasHistory('missing'), isFalse);
+    expect(
+      await sqliteService.updateSavedFile(
+        'video-00',
+        '/downloads/old.mp4',
+        'old.mp4',
+      ),
+      isTrue,
+    );
+    expect(sqliteService.getHistory(), hasLength(30));
+
+    await Future.wait([
+      pagination.loadMoreHistory(),
+      pagination.loadMoreHistory(),
+    ]);
+    expect(sqliteService.getHistory(), hasLength(60));
+    expect(sqliteService.getHistory().last.id, 'video-05');
+    await pagination.loadMoreHistory();
+    final loaded = sqliteService.getHistory();
+    expect(loaded.map((task) => task.id).toSet(), hasLength(65));
+    expect(loaded.last.savedFileName, 'old.mp4');
+    expect(pagination.hasMoreHistory, isFalse);
+  });
+
+  test(
+    'SQLite paging stays consistent after inserting, deleting and clearing',
+    () async {
+      final database = AppDatabase.forTesting(NativeDatabase.memory());
+      final sqliteDao = DownloadHistoryDao(database);
+      final sqliteService = HistoryService(sqliteDao);
+      addTearDown(() async {
+        sqliteService.dispose();
+        await database.close();
+      });
+      for (var index = 0; index < 32; index++) {
+        final id = 'video-${index.toString().padLeft(2, '0')}';
+        await sqliteDao.insertDownloadHistory(task(id));
+      }
+
+      final pagination = sqliteService as HistoryPagination;
+      await sqliteService.initialize();
+      await sqliteService.addToHistory(
+        task('newest').copyWith(createdAt: 2000),
+      );
+      await sqliteService.addToHistory(task('oldest').copyWith(createdAt: 500));
+      await sqliteService.removeFromHistory('video-30');
+      expect(sqliteService.getHistory().first.id, 'newest');
+      expect(sqliteService.getHistory().last.id, 'video-02');
+      expect(await sqliteService.hasHistory('video-30'), isFalse);
+      expect(await sqliteService.hasHistory('oldest'), isTrue);
+
+      await pagination.loadMoreHistory();
+      expect(
+        sqliteService.getHistory().map((task) => task.id),
+        (await sqliteDao.getAllDownloadHistory()).map((task) => task.id),
+      );
+      await sqliteService.clearHistory();
+      await pagination.loadMoreHistory();
+      expect(sqliteService.getHistory(), isEmpty);
+      expect(pagination.hasMoreHistory, isFalse);
+      expect(await sqliteService.hasHistory('oldest'), isFalse);
+
+      await sqliteService.addToHistory(task('fresh'));
+      expect(sqliteService.getHistory().single.id, 'fresh');
+    },
+  );
 }
 
 class FakeDownloadHistoryDao implements DownloadHistoryDao {

@@ -17,15 +17,16 @@ void main() {
     await db.close();
   });
 
-  DownloadTask task(String id, {String? playlistId}) => DownloadTask(
-    id: id,
-    url: 'https://e.com/$id',
-    title: 'Title $id',
-    type: DownloadType.video,
-    status: DownloadStatus.completed,
-    createdAt: 1000,
-    playlistId: playlistId,
-  );
+  DownloadTask task(String id, {String? playlistId, int createdAt = 1000}) =>
+      DownloadTask(
+        id: id,
+        url: 'https://e.com/$id',
+        title: 'Title $id',
+        type: DownloadType.video,
+        status: DownloadStatus.completed,
+        createdAt: createdAt,
+        playlistId: playlistId,
+      );
 
   test('插入后可按 id 检索并保留字段', () async {
     await dao.insertDownloadHistory(task('a'));
@@ -43,6 +44,46 @@ void main() {
 
     final pl1 = await dao.getDownloadHistoryByPlaylistId('PL1');
     expect(pl1.map((t) => t.id).toSet(), {'a', 'c'});
+  });
+
+  test('pages by time and id across ties and intervening inserts', () async {
+    final paginated = dao as PaginatedDownloadHistoryDao;
+    await dao.insertDownloadHistory(task('a'));
+    await dao.insertDownloadHistory(task('z', createdAt: 900));
+    await dao.insertDownloadHistory(task('c'));
+    await dao.insertDownloadHistory(task('b'));
+
+    final first = await paginated.getDownloadHistoryPage(limit: 2);
+    expect(first.tasks.map((task) => task.id), ['c', 'b']);
+    expect(first.nextCursor, (downloadedAt: 1000, id: 'b'));
+    expect(await paginated.hasDownloadHistory('z'), isTrue);
+
+    await dao.insertDownloadHistory(task('newest', createdAt: 1100));
+    final next = await paginated.getDownloadHistoryPage(
+      limit: 2,
+      before: first.nextCursor,
+    );
+    expect(next.tasks.map((task) => task.id), ['a', 'z']);
+    expect(next.nextCursor, isNull);
+    expect(await paginated.hasDownloadHistory('missing'), isFalse);
+  });
+
+  test('uses the stored timestamp for a legacy row cursor', () async {
+    final paginated = dao as PaginatedDownloadHistoryDao;
+    await dao.insertDownloadHistory(task('a'));
+    await dao.insertDownloadHistory(task('b'));
+    await db.customStatement('UPDATE download_history SET downloaded_at = 0');
+
+    final first = await paginated.getDownloadHistoryPage(limit: 1);
+    expect(first.tasks.single.id, 'b');
+    expect(first.tasks.single.createdAt, greaterThan(0));
+    expect(first.nextCursor, (downloadedAt: 0, id: 'b'));
+    final next = await paginated.getDownloadHistoryPage(
+      limit: 1,
+      before: first.nextCursor,
+    );
+    expect(next.tasks.single.id, 'a');
+    expect(next.nextCursor, isNull);
   });
 
   test('按 id / 歌单 / 全部删除', () async {

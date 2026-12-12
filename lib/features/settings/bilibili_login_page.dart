@@ -5,6 +5,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 import '../../core/services/cookie_service.dart';
 import '../../core/utils/app_logger.dart';
+import '../../shared/i18n/app_localizations.dart';
 
 class BilibiliLoginPage extends StatefulWidget {
   const BilibiliLoginPage({super.key});
@@ -17,7 +18,8 @@ class _BilibiliLoginPageState extends State<BilibiliLoginPage> {
   WebViewController? _controller;
   final CookieService _cookieService = CookieService();
   bool _isLoading = true;
-  String _statusMessage = '正在检查登录状态...';
+  String Function(AppLocalizations) _statusMessage = (loc) =>
+      loc.loginCheckingStatus;
   bool _loginDetected = false;
   bool _isControllerReady = false;
   bool _hasExistingCookie = false;
@@ -43,7 +45,7 @@ class _BilibiliLoginPageState extends State<BilibiliLoginPage> {
           if (!mounted) return;
           setState(() {
             _hasExistingCookie = true;
-            _statusMessage = '已保存 Bilibili Cookie，如需重新登录请点击下方按钮';
+            _statusMessage = (loc) => loc.bilibiliCookieStatus;
             _isLoading = false;
           });
           return;
@@ -62,7 +64,7 @@ class _BilibiliLoginPageState extends State<BilibiliLoginPage> {
   Future<void> _clearWebViewCookiesAndInit() async {
     if (!mounted) return;
     setState(() {
-      _statusMessage = '正在清理旧 Cookie...';
+      _statusMessage = (loc) => loc.loginClearingCookies;
     });
     try {
       final cookieManager = WebViewCookieManager();
@@ -90,14 +92,15 @@ class _BilibiliLoginPageState extends State<BilibiliLoginPage> {
             if (!mounted) return;
             setState(() {
               _isLoading = true;
-              _statusMessage = '正在加载...';
+              _statusMessage = (loc) => loc.loading;
             });
           },
           onPageFinished: (String url) async {
             if (!mounted) return;
             setState(() {
               _isLoading = false;
-              _statusMessage = '请登录您的 Bilibili 账号';
+              _statusMessage = (loc) =>
+                  loc.loginSitePrompt.replaceAll('{site}', 'Bilibili');
             });
 
             // 检查是否已登录
@@ -176,7 +179,7 @@ class _BilibiliLoginPageState extends State<BilibiliLoginPage> {
 
       if (mounted) {
         setState(() {
-          _statusMessage = '✅ 登录成功！Cookie 已保存';
+          _statusMessage = (loc) => loc.loginCookiesSaved;
         });
 
         // 延迟后关闭页面
@@ -190,7 +193,8 @@ class _BilibiliLoginPageState extends State<BilibiliLoginPage> {
       AppLogger.error('保存 Cookie 失败', e);
       if (mounted) {
         setState(() {
-          _statusMessage = '❌ 保存 Cookie 失败: $e';
+          _statusMessage = (loc) =>
+              loc.loginCookieSaveFailed.replaceAll('{error}', '$e');
         });
       }
     }
@@ -311,30 +315,33 @@ class _BilibiliLoginPageState extends State<BilibiliLoginPage> {
 
   @override
   Widget build(BuildContext context) {
+    final loc = AppLocalizations.of(context)!;
     return Scaffold(
       appBar: AppBar(
-        title: const Text('登录 Bilibili'),
+        title: Text(loc.loginSiteTitle.replaceAll('{site}', 'Bilibili')),
         actions: [
           if (!_hasExistingCookie)
             TextButton(
               onPressed: () async {
                 await _checkLoginStatus();
                 if (!_loginDetected && context.mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('未检测到登录状态，请先登录')),
-                  );
+                  ScaffoldMessenger.of(
+                    context,
+                  ).showSnackBar(SnackBar(content: Text(loc.loginNotDetected)));
                 }
               },
-              child: const Text('检查登录'),
+              child: Text(loc.detectLogin),
             ),
         ],
       ),
-      body: _hasExistingCookie ? _buildExistingCookieView() : _buildLoginView(),
+      body: _hasExistingCookie
+          ? _buildExistingCookieView(loc)
+          : _buildLoginView(loc),
     );
   }
 
   /// 显示已有 Cookie 的界面
-  Widget _buildExistingCookieView() {
+  Widget _buildExistingCookieView(AppLocalizations loc) {
     return Center(
       child: Padding(
         padding: const EdgeInsets.all(24.0),
@@ -344,12 +351,12 @@ class _BilibiliLoginPageState extends State<BilibiliLoginPage> {
             Icon(Icons.check_circle_outline, size: 64, color: Colors.green),
             const SizedBox(height: 16),
             Text(
-              '已登录 Bilibili',
+              loc.bilibiliSignedIn,
               style: Theme.of(context).textTheme.headlineSmall,
             ),
             const SizedBox(height: 8),
             Text(
-              'Cookie 已保存，可以直接下载 Bilibili 视频',
+              loc.bilibiliSavedCookieHint,
               textAlign: TextAlign.center,
               style: Theme.of(context).textTheme.bodyMedium,
             ),
@@ -357,13 +364,13 @@ class _BilibiliLoginPageState extends State<BilibiliLoginPage> {
             FilledButton.icon(
               onPressed: () => Navigator.of(context).pop(),
               icon: const Icon(Icons.check),
-              label: const Text('确定'),
+              label: Text(loc.ok),
             ),
             const SizedBox(height: 16),
             TextButton.icon(
               onPressed: _clearAndReLogin,
               icon: const Icon(Icons.refresh),
-              label: const Text('重新登录'),
+              label: Text(loc.loginAgain),
             ),
           ],
         ),
@@ -372,7 +379,7 @@ class _BilibiliLoginPageState extends State<BilibiliLoginPage> {
   }
 
   /// 显示登录界面
-  Widget _buildLoginView() {
+  Widget _buildLoginView(AppLocalizations loc) {
     return Column(
       children: [
         // 状态栏
@@ -399,7 +406,7 @@ class _BilibiliLoginPageState extends State<BilibiliLoginPage> {
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  _statusMessage,
+                  _statusMessage(loc),
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
               ),
@@ -411,13 +418,13 @@ class _BilibiliLoginPageState extends State<BilibiliLoginPage> {
         Expanded(
           child: _isControllerReady && _controller != null
               ? WebViewWidget(controller: _controller!)
-              : const Center(
+              : Center(
                   child: Column(
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
-                      CircularProgressIndicator(),
-                      SizedBox(height: 16),
-                      Text('正在初始化 WebView...'),
+                      const CircularProgressIndicator(),
+                      const SizedBox(height: 16),
+                      Text(loc.loginInitializingWebView),
                     ],
                   ),
                 ),

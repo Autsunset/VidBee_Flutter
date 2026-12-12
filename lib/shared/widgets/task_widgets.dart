@@ -96,6 +96,14 @@ class TaskStatusChip extends StatelessWidget {
     final isGlass = AppTheme.isLiquidGlass(context);
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final (Color color, String label) = switch (status) {
+      DownloadStatus.paused => (
+        Theme.of(context).colorScheme.outline,
+        loc.downloadPaused,
+      ),
+      DownloadStatus.retrying => (
+        Theme.of(context).colorScheme.tertiary,
+        loc.retryingTask,
+      ),
       DownloadStatus.pending => (
         isGlass
             ? (isDark ? const Color(0xFFFFD17B) : const Color(0xFF875C00))

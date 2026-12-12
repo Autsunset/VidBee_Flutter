@@ -28,7 +28,20 @@
 
 ---
 
-### What's New in v2026.08.11.1
+### What's New in v2026.12.12
+
+- Pause a download or queued task and resume it without starting a new history entry. After a restart, tap **Start queue** to run pending tasks. Manually paused items stay paused.
+- Temporary network failures trigger up to two additional attempts. Resuming reuses the same file path; the server and format determine whether partial data can be reused.
+- Each new file includes the task ID, so concurrent downloads with the same title no longer compete for one file. VidBee reports success only after resolving a non-empty media file.
+- Changing the link clears the old preview. Switching audio/video modes selects an available format for the new mode.
+- History loads in pages of 30. Progress updates refresh individual rows instead of rebuilding the entire list.
+- Settings, download controls, errors and notifications use the app's supported languages.
+
+### Android build checks
+
+Pushes to `main` and pull requests run analysis and tests. To build signed APKs, run **Flutter Build Signed Release** manually on `main` (artifacts only) or a version tag (GitHub Release). The build checks the signing certificate, application ID, ABI and version against the previous release before uploading any APK.
+
+### v2026.08.11.1
 
 - Corrected premature completion events when no usable output file is produced.
 - Prevented concurrent downloads from associating another task's newest file.

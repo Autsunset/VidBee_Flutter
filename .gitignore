@@ -36,6 +36,7 @@ walkthrough.md
 .pub-cache/
 .pub/
 /build/
+/tmp/
 /coverage/
 
 # Symbolication related
