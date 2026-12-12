@@ -8,6 +8,7 @@ import 'package:share_plus/share_plus.dart';
 import '../../core/models/download_task.dart';
 import '../../core/providers/providers.dart';
 import '../../core/services/history_service.dart';
+import '../../core/utils/app_logger.dart';
 import '../../core/utils/file_opener.dart';
 import '../../shared/i18n/app_localizations.dart';
 import '../../shared/theme/app_theme.dart';
@@ -24,20 +25,28 @@ class HistoryPage extends ConsumerStatefulWidget {
 
 class _HistoryPageState extends ConsumerState<HistoryPage> {
   late final HistoryService _historyService;
+  late final HistoryPagination? _pagination;
   StreamSubscription<List<DownloadTask>>? _historySubscription;
   List<DownloadTask> _history = [];
   final _scrollController = ScrollController();
+  bool _isLoadingMore = false;
 
   @override
   void initState() {
     super.initState();
     _historyService = ref.read(historyServiceProvider);
+    _pagination = switch (_historyService) {
+      final HistoryPagination pagination => pagination,
+      _ => null,
+    };
+    _scrollController.addListener(_loadMoreNearEnd);
     _history = _historyService.getHistory();
     _historySubscription = _historyService.historyStream.listen((history) {
       if (mounted) {
         setState(() {
           _history = history;
         });
+        _checkPaginationAfterLayout();
       }
     });
     _initializeHistory();
@@ -49,6 +58,39 @@ class _HistoryPageState extends ConsumerState<HistoryPage> {
       setState(() {
         _history = _historyService.getHistory();
       });
+      _checkPaginationAfterLayout();
+    }
+  }
+
+  void _checkPaginationAfterLayout() {
+    if (_pagination?.hasMoreHistory != true) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _loadMoreNearEnd();
+    });
+  }
+
+  void _loadMoreNearEnd() {
+    final pagination = _pagination;
+    if (pagination == null ||
+        !pagination.hasMoreHistory ||
+        _isLoadingMore ||
+        _scrollController.positions.length != 1) {
+      return;
+    }
+    final position = _scrollController.position;
+    if (position.hasContentDimensions && position.extentAfter <= 320) {
+      unawaited(_loadMore(pagination));
+    }
+  }
+
+  Future<void> _loadMore(HistoryPagination pagination) async {
+    _isLoadingMore = true;
+    try {
+      await pagination.loadMoreHistory();
+    } catch (error, stackTrace) {
+      AppLogger.error('加载更多历史记录失败', error, stackTrace);
+    } finally {
+      _isLoadingMore = false;
     }
   }
 
@@ -64,6 +106,7 @@ class _HistoryPageState extends ConsumerState<HistoryPage> {
     final loc = AppLocalizations.of(context)!;
 
     if (AppTheme.isLiquidGlass(context)) {
+      final more = _pagination?.hasMoreHistory == true ? '+' : '';
       return ListView.builder(
         key: const PageStorageKey('history-list'),
         controller: _scrollController,
@@ -96,7 +139,7 @@ class _HistoryPageState extends ConsumerState<HistoryPage> {
                       children: [
                         Expanded(
                           child: Text(
-                            '${loc.savedLocally}  /  ${_history.length}',
+                            '${loc.savedLocally}  /  ${_history.length}$more',
                             style: Theme.of(context).textTheme.labelLarge,
                           ),
                         ),

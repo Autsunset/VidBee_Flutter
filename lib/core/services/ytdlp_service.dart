@@ -16,6 +16,15 @@ import '../utils/media_scanner.dart';
 import '../utils/permission_helper.dart';
 import 'cookie_service.dart';
 
+class DownloadEngineFailure implements Exception {
+  const DownloadEngineFailure(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
 class YtDlpUpdateResult {
   const YtDlpUpdateResult({required this.success, this.version, this.message});
 
@@ -50,6 +59,9 @@ class YtDlpService {
   Future<bool>? _initializeFuture;
   Future<YtDlpUpdateResult>? _updateFuture;
   final Map<String, StreamSubscription> _subscriptions = {};
+  final Set<String> _preparing = {};
+  final Map<String, String> _tasksByProcess = {};
+  int _attemptNumber = 0;
 
   /// 初始化服务
   Future<bool> initialize() async {
@@ -139,8 +151,10 @@ class YtDlpService {
   void _setupEventListeners() {
     // 进度更新
     _subscriptions['progress'] = _youtubeDL.onProgress.listen((progress) {
+      final taskId = _tasksByProcess[progress.processId];
+      if (taskId == null) return;
       final event = DownloadProgressEvent(
-        taskId: progress.processId,
+        taskId: taskId,
         progress: progress.progress.toDouble(),
         eta: progress.eta.inSeconds,
       );
@@ -149,6 +163,8 @@ class YtDlpService {
 
     // 状态变化
     _subscriptions['state'] = _youtubeDL.onStateChanged.listen((state) {
+      final taskId = _tasksByProcess[state.processId];
+      if (taskId == null) return;
       vidbee.DownloadStatus status;
       if (state.state == DownloadStateType.started) {
         status = vidbee.DownloadStatus.downloading;
@@ -157,21 +173,17 @@ class YtDlpService {
       } else if (state.state == DownloadStateType.cancelled) {
         status = vidbee.DownloadStatus.cancelled;
       } else {
-        status = vidbee.DownloadStatus.pending;
+        return;
       }
-      final event = DownloadStatusChangedEvent(
-        taskId: state.processId,
-        status: status,
-      );
+      final event = DownloadStatusChangedEvent(taskId: taskId, status: status);
       eventBus.fire(event);
     });
 
     // 错误事件
     _subscriptions['error'] = _youtubeDL.onError.listen((error) {
-      final event = DownloadErrorEvent(
-        taskId: error.processId,
-        error: error.error,
-      );
+      final taskId = _tasksByProcess[error.processId];
+      if (taskId == null) return;
+      final event = DownloadErrorEvent(taskId: taskId, error: error.error);
       eventBus.fire(event);
     });
   }
@@ -279,12 +291,10 @@ class YtDlpService {
     vidbee.DownloadTask task, {
     String? customUA,
   }) async {
-    if (!_isInitialized) {
-      final initialized = await initialize();
-      if (!initialized) return null;
-    }
-
+    final processId = '${task.id}-${++_attemptNumber}';
+    _preparing.add(task.id);
     try {
+      if (!_isInitialized && !await initialize()) return null;
       // 优先使用任务中的下载路径，如果没有则使用默认路径
       String downloadPath = task.downloadPath ?? '';
 
@@ -322,16 +332,21 @@ class YtDlpService {
           _defaultAudioQuality;
 
       // 使用VidBee_前缀 + 视频标题作为文件名，既保留标题又避免问题
-      final outputTemplate = 'VidBee_%(title)s.%(ext)s';
+      final outputTemplate =
+          '${downloadOutputStem(task.id, task.title)}.%(ext)s';
       AppLogger.debug('输出文件名: $outputTemplate');
 
       // 构建请求选项（与解析共用逻辑：Bilibili/UA/Cookie/Referer 等）
-      final built = await _buildRequestOptions(task.url, customUA);
+      final built = await _buildRequestOptions(
+        task.url,
+        customUA ?? prefs.getString('custom_ua'),
+      );
       final downloadUrl = built.url;
       final customOptions = built.options;
 
       final request = createDownloadRequest(
         task: task,
+        processId: processId,
         downloadUrl: downloadUrl,
         downloadPath: downloadPath,
         outputTemplate: outputTemplate,
@@ -339,18 +354,19 @@ class YtDlpService {
         customOptions: customOptions,
       );
 
-      AppLogger.debug('下载格式: ${request.format}, 嵌入封面: ${request.embedThumbnail}');
+      AppLogger.debug(
+        '下载格式: ${request.format}, 嵌入封面: ${request.embedThumbnail}',
+      );
 
+      if (!_preparing.remove(task.id)) return null;
+      _tasksByProcess[processId] = task.id;
       final result = await _youtubeDL.download(request);
 
       if (result.status == OperationStatus.success) {
-        // 优先采用插件返回的真实输出路径；若其为空或仍是模板，则在下载目录中
-        // 按 VidBee_<标题> 安全化匹配。
-        // 切勿把含 %(title)s 的模板路径写回任务/历史。
-        final actualPath = await _resolveOutputPath(
+        final actualPath = await resolveOutputPath(
           result.outputPath,
           downloadPath,
-          task.title,
+          task,
         );
         if (actualPath == null) {
           AppLogger.error(
@@ -370,11 +386,16 @@ class YtDlpService {
         return actualPath;
       } else {
         AppLogger.error('下载失败', result.errorMessage);
-        return null;
+        throw DownloadEngineFailure(result.errorMessage ?? '');
       }
+    } on DownloadEngineFailure {
+      rethrow;
     } catch (e) {
       AppLogger.error('下载异常', e);
-      return null;
+      rethrow;
+    } finally {
+      _preparing.remove(task.id);
+      _tasksByProcess.remove(processId);
     }
   }
 
@@ -395,19 +416,25 @@ class YtDlpService {
     required String downloadPath,
     required String outputTemplate,
     required int configuredAudioQuality,
+    String? processId,
     Map<String, String>? customOptions,
   }) {
     final isAudio = task.type == vidbee.DownloadType.audio;
-    final effectiveOptions = <String, String>{
-      ...?customOptions,
-    };
+    final effectiveOptions = <String, String>{...?customOptions};
 
     // 确定下载格式
-    String format;
+    final selected = task.selectedFormat;
+    final formatId = selected?.formatId.trim() ?? '';
+    final hasFormatId = formatId.isNotEmpty && formatId != 'unknown';
+    final String format;
     if (isAudio) {
-      format = 'bestaudio/best';
-    } else if (task.selectedFormat != null) {
-      format = '${task.selectedFormat!.formatId}+bestaudio/best';
+      format = hasFormatId && selected != null && !selected.hasVideo
+          ? '$formatId/bestaudio/best'
+          : 'bestaudio/best';
+    } else if (hasFormatId && selected != null && selected.hasVideo) {
+      format = selected.hasAudio
+          ? '$formatId/best'
+          : '$formatId+bestaudio/best';
     } else {
       format = 'bestvideo+bestaudio/best';
     }
@@ -421,7 +448,7 @@ class YtDlpService {
       outputPath: downloadPath,
       outputTemplate: outputTemplate,
       format: format,
-      processId: task.id,
+      processId: processId ?? task.id,
       embedThumbnail: isAudio,
       embedMetadata: true,
       extractAudio: isAudio,
@@ -432,79 +459,54 @@ class YtDlpService {
   }
 
   /// 解析下载产物的真实路径。
-  ///
-  /// 优先级：插件返回的真实路径 > 按标题安全化匹配 > null。
-  /// 不再使用"目录中最新文件"的启发式，避免多任务并发写入同一目录时张冠李戴。
-  /// 也绝不返回含 `%(...)` 的未展开模板。
-  Future<String?> _resolveOutputPath(
+  @visibleForTesting
+  static Future<String?> resolveOutputPath(
     String? pluginOutputPath,
     String downloadPath,
-    String? title,
+    vidbee.DownloadTask task,
   ) async {
-    // 1. 插件已返回真实存在的文件路径（且不是未展开的模板）
-    if (pluginOutputPath != null &&
-        pluginOutputPath.isNotEmpty &&
-        !isYtDlpTemplatePath(pluginOutputPath)) {
-      final pluginFile = File(pluginOutputPath);
-      if (await pluginFile.exists()) {
-        return pluginOutputPath;
-      }
-      // 有时插件只回文件名，拼到下载目录再试
-      final joined = '$downloadPath/${fileNameFromPath(pluginOutputPath)}';
-      if (joined != pluginOutputPath && await File(joined).exists()) {
-        return joined;
+    final stem = downloadOutputStem(task.id, task.title);
+    final extensions = task.type == vidbee.DownloadType.audio
+        ? const {'mp3'}
+        : _videoExtensions;
+    final names = extensions.map((extension) => '$stem.$extension').toSet();
+    final reported = fileNameFromPath(pluginOutputPath ?? '');
+    final candidates = [if (names.remove(reported)) reported, ...names];
+    for (final name in candidates) {
+      final file = File('$downloadPath/$name');
+      final stat = await file.stat();
+      if (stat.type == FileSystemEntityType.file && stat.size > 0) {
+        return file.path;
       }
     }
-
-    // 2. 按 VidBee_<标题> 在下载目录中安全化匹配
-    return _findDownloadedFileByTitle(downloadPath, title);
+    return null;
   }
 
-  /// 在下载目录中按 VidBee_<标题> 查找已完成文件（安全化比对）。
-  Future<String?> _findDownloadedFileByTitle(
-    String downloadPath,
-    String? title,
-  ) async {
-    try {
-      final dir = Directory(downloadPath);
-      if (!await dir.exists()) return null;
-
-      final candidatePaths = <String>[];
-      final modifiedMsByPath = <String, int>{};
-      await for (final entity in dir.list()) {
-        if (entity is! File) continue;
-        if (entity.path.endsWith('.part') || entity.path.endsWith('.ytdl')) {
-          continue;
-        }
-        candidatePaths.add(entity.path);
-        final stat = await entity.stat();
-        modifiedMsByPath[entity.path] = stat.modified.millisecondsSinceEpoch;
-      }
-
-      final matched = matchDownloadedFileByTitle(
-        candidatePaths: candidatePaths,
-        title: title,
-        modifiedMsByPath: modifiedMsByPath,
-        allowNewestFallback: false,
-      );
-      if (matched == null) {
-        AppLogger.debug(
-          '按标题未匹配到下载文件: dir=$downloadPath, title=$title, '
-          'candidates=${candidatePaths.length}',
-        );
-      }
-      return matched;
-    } catch (e) {
-      AppLogger.error('查找下载文件失败', e);
-      return null;
-    }
-  }
+  static const _videoExtensions = {
+    'mp4',
+    'mkv',
+    'webm',
+    'mov',
+    'm4v',
+    'flv',
+    'avi',
+    'ts',
+    '3gp',
+    'ogv',
+    'mpeg',
+    'mpg',
+    'm2ts',
+  };
 
   /// 取消下载
   Future<bool> cancelDownload(String taskId) async {
+    if (_preparing.remove(taskId)) return true;
+    final process = _tasksByProcess.entries
+        .where((entry) => entry.value == taskId)
+        .firstOrNull;
+    if (process == null) return false;
     try {
-      final cancelled = await _youtubeDL.cancelDownload(taskId);
-      return cancelled;
+      return await _youtubeDL.cancelDownload(process.key);
     } catch (e) {
       AppLogger.error('取消下载失败', e);
       return false;
@@ -727,5 +729,6 @@ class YtDlpService {
       sub.cancel();
     }
     _subscriptions.clear();
+    _isInitialized = false;
   }
 }

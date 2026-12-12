@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 import '../../core/services/cookie_service.dart';
 import '../../core/utils/app_logger.dart';
+import '../../shared/i18n/app_localizations.dart';
 
 class WebViewLoginPage extends StatefulWidget {
   final String title;
@@ -26,11 +27,14 @@ class WebViewLoginPage extends StatefulWidget {
   State<WebViewLoginPage> createState() => _WebViewLoginPageState();
 }
 
+enum _StatusPresentation { info, retry, error }
+
 class _WebViewLoginPageState extends State<WebViewLoginPage> {
   WebViewController? _controller;
   final CookieService _cookieService = CookieService();
   bool _isLoading = true;
-  String _statusMessage = '正在加载登录页面...';
+  String Function(AppLocalizations) _statusMessage = (loc) => loc.loading;
+  _StatusPresentation _statusPresentation = _StatusPresentation.info;
   bool _loginDetected = false;
 
   @override
@@ -39,8 +43,16 @@ class _WebViewLoginPageState extends State<WebViewLoginPage> {
     // 确保每次打开页面时都是全新状态
     _loginDetected = false;
     _isLoading = true;
-    _statusMessage = '正在清理旧 Cookie...';
+    _setStatus((loc) => loc.loginClearingCookies);
     _clearWebViewCookiesAndInit();
+  }
+
+  void _setStatus(
+    String Function(AppLocalizations) message, [
+    _StatusPresentation presentation = _StatusPresentation.info,
+  ]) {
+    _statusMessage = message;
+    _statusPresentation = presentation;
   }
 
   /// 先清理 WebView Cookie，再初始化 WebView
@@ -70,14 +82,19 @@ class _WebViewLoginPageState extends State<WebViewLoginPage> {
             if (!mounted) return;
             setState(() {
               _isLoading = true;
-              _statusMessage = '正在加载...';
+              _setStatus((loc) => loc.loading);
             });
           },
           onPageFinished: (String url) async {
             if (!mounted) return;
             setState(() {
               _isLoading = false;
-              _statusMessage = '请登录您的 ${widget.title} 账号，登录后点击"检查登录"';
+              _setStatus(
+                (loc) => loc.loginSiteManualPrompt.replaceAll(
+                  '{site}',
+                  widget.title,
+                ),
+              );
             });
           },
           onWebResourceError: (WebResourceError error) {
@@ -90,36 +107,34 @@ class _WebViewLoginPageState extends State<WebViewLoginPage> {
             if (mounted) {
               setState(() {
                 _isLoading = false;
-                String errorMsg = '加载失败';
-
-                // 根据错误码提供更详细的错误信息
-                switch (error.errorCode) {
-                  case -1:
-                    errorMsg = '未知错误';
-                    break;
-                  case -2:
-                    errorMsg = '服务器未响应，请检查网络连接';
-                    break;
-                  case -6:
-                    errorMsg = '连接被拒绝，服务器可能拒绝访问';
-                    break;
-                  case -7:
-                    errorMsg = '连接超时，请检查网络';
-                    break;
-                  case -8:
-                    errorMsg = '连接关闭';
-                    break;
-                  case -10:
-                    errorMsg = '无法解析服务器名称，请检查 DNS 设置';
-                    break;
-                  case -11:
-                    errorMsg = '无法连接到服务器';
-                    break;
-                  default:
-                    errorMsg = '加载失败: ${error.description}';
-                }
-
-                _statusMessage = '$errorMsg (错误码: ${error.errorCode})';
+                final code = error.errorCode;
+                final description = error.description;
+                final String Function(AppLocalizations)? reason =
+                    switch (code) {
+                      -1 => (loc) => loc.webLoginUnknownError,
+                      -2 => (loc) => loc.webLoginServerNotResponding,
+                      -6 => (loc) => loc.webLoginConnectionRefused,
+                      -7 => (loc) => loc.webLoginConnectionTimedOut,
+                      -8 => (loc) => loc.webLoginConnectionClosed,
+                      -10 => (loc) => loc.webLoginDnsError,
+                      -11 => (loc) => loc.webLoginCannotConnect,
+                      _ => null,
+                    };
+                _setStatus(
+                  (loc) => loc.webLoginErrorWithCode
+                      .replaceAll('{code}', '$code')
+                      .replaceAll(
+                        '{message}',
+                        reason?.call(loc) ??
+                            loc.webLoginLoadFailed.replaceAll(
+                              '{error}',
+                              description,
+                            ),
+                      ),
+                  reason == null
+                      ? _StatusPresentation.error
+                      : _StatusPresentation.retry,
+                );
               });
             }
           },
@@ -156,7 +171,7 @@ class _WebViewLoginPageState extends State<WebViewLoginPage> {
 
       if (mounted) {
         setState(() {
-          _statusMessage = '✅ 登录成功！Cookie 已保存';
+          _setStatus((loc) => loc.loginCookiesSaved);
         });
 
         // 延迟后关闭页面
@@ -170,7 +185,10 @@ class _WebViewLoginPageState extends State<WebViewLoginPage> {
       AppLogger.error('保存 Cookie 失败', e);
       if (mounted) {
         setState(() {
-          _statusMessage = '❌ 保存 Cookie 失败: $e';
+          _setStatus(
+            (loc) => loc.loginCookieSaveFailed.replaceAll('{error}', '$e'),
+            _StatusPresentation.error,
+          );
         });
       }
     }
@@ -194,9 +212,11 @@ class _WebViewLoginPageState extends State<WebViewLoginPage> {
 
   @override
   Widget build(BuildContext context) {
+    final loc = AppLocalizations.of(context)!;
+    final hasError = _statusPresentation == _StatusPresentation.error;
     return Scaffold(
       appBar: AppBar(
-        title: Text('登录 ${widget.title}'),
+        title: Text(loc.loginSiteTitle.replaceAll('{site}', widget.title)),
         actions: [
           TextButton(
             onPressed: _controller == null
@@ -219,8 +239,8 @@ class _WebViewLoginPageState extends State<WebViewLoginPage> {
                       } else {
                         if (context.mounted) {
                           ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(
-                              content: Text('未检测到 Cookie，请先在页面中登录'),
+                            SnackBar(
+                              content: Text(loc.loginCookiesUnavailable),
                             ),
                           );
                         }
@@ -229,12 +249,19 @@ class _WebViewLoginPageState extends State<WebViewLoginPage> {
                       AppLogger.error('获取 Cookie 失败', e);
                       if (context.mounted) {
                         ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(content: Text('获取 Cookie 失败: $e')),
+                          SnackBar(
+                            content: Text(
+                              loc.loginCookieReadFailed.replaceAll(
+                                '{error}',
+                                '$e',
+                              ),
+                            ),
+                          ),
                         );
                       }
                     }
                   },
-            child: const Text('保存 Cookie'),
+            child: Text(loc.loginSaveCookies),
           ),
         ],
       ),
@@ -246,7 +273,7 @@ class _WebViewLoginPageState extends State<WebViewLoginPage> {
             padding: const EdgeInsets.all(12),
             color: _loginDetected
                 ? Colors.green.withValues(alpha: 0.1)
-                : _statusMessage.contains('失败')
+                : hasError
                 ? Colors.red.withValues(alpha: 0.1)
                 : Theme.of(context).colorScheme.surfaceContainerHighest,
             child: Row(
@@ -261,36 +288,35 @@ class _WebViewLoginPageState extends State<WebViewLoginPage> {
                   Icon(
                     _loginDetected
                         ? Icons.check_circle
-                        : _statusMessage.contains('失败')
+                        : hasError
                         ? Icons.error_outline
                         : Icons.info_outline,
                     size: 16,
                     color: _loginDetected
                         ? Colors.green
-                        : _statusMessage.contains('失败')
+                        : hasError
                         ? Colors.red
                         : null,
                   ),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    _statusMessage,
+                    _statusMessage(loc),
                     style: Theme.of(context).textTheme.bodySmall,
                   ),
                 ),
                 // 错误时显示重试按钮
-                if (_statusMessage.contains('失败') ||
-                    _statusMessage.contains('错误'))
+                if (_statusPresentation != _StatusPresentation.info)
                   TextButton.icon(
                     onPressed: () {
                       setState(() {
                         _isLoading = true;
-                        _statusMessage = '正在重新加载...';
+                        _setStatus((loc) => loc.loginReloading);
                       });
                       _controller?.reload();
                     },
                     icon: const Icon(Icons.refresh, size: 16),
-                    label: const Text('重试'),
+                    label: Text(loc.retry),
                   ),
               ],
             ),

@@ -4,6 +4,8 @@ enum DownloadType { video, audio }
 
 enum DownloadStatus {
   pending,
+  paused,
+  retrying,
   downloading,
   processing,
   completed,

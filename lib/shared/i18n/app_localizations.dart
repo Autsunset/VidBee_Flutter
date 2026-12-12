@@ -78,6 +78,16 @@ class AppLocalizations {
   String get selectFormat => _translate('selectFormat');
   String get downloadInProgress => _translate('downloadInProgress');
   String get downloadPaused => _translate('downloadPaused');
+  String get pause => _translate('pause');
+  String get resume => _translate('resume');
+  String get startQueue => _translate('startQueue');
+  String get retryingTask => _translate('retryingTask');
+  String get downloadInterrupted => _translate('downloadInterrupted');
+  String get downloadOutputMissing => _translate('downloadOutputMissing');
+  String get downloadFilenameMissing => _translate('downloadFilenameMissing');
+  String get downloadTimeout => _translate('downloadTimeout');
+  String get timeRemaining => _translate('timeRemaining');
+  String get downloadControlFailed => _translate('downloadControlFailed');
   String get downloadCancelled => _translate('downloadCancelled');
   String get downloadCompleted => _translate('downloadCompleted');
   String get delete => _translate('delete');
@@ -276,6 +286,45 @@ class AppLocalizations {
 
   String get logs => _translate('logs');
   String get logsSubtitle => _translate('logsSubtitle');
+  String get logsStartTime => _translate('logsStartTime');
+  String get logsEndTime => _translate('logsEndTime');
+  String get logsEmptyRange => _translate('logsEmptyRange');
+  String get logsCopied => _translate('logsCopied');
+  String get logsExportFile => _translate('logsExportFile');
+  String get logsShareTitle => _translate('logsShareTitle');
+  String get logsReadFailed => _translate('logsReadFailed');
+  String get logsExportFailed => _translate('logsExportFailed');
+  String get logsExported => _translate('logsExported');
+  String get permissionOpenSettings => _translate('permissionOpenSettings');
+  String get loginSiteTitle => _translate('loginSiteTitle');
+  String get loginSitePrompt => _translate('loginSitePrompt');
+  String get loginSiteManualPrompt => _translate('loginSiteManualPrompt');
+  String get loginCheckingStatus => _translate('loginCheckingStatus');
+  String get loginClearingCookies => _translate('loginClearingCookies');
+  String get loginReloading => _translate('loginReloading');
+  String get loginInitializingWebView => _translate('loginInitializingWebView');
+  String get loginNotDetected => _translate('loginNotDetected');
+  String get loginAgain => _translate('loginAgain');
+  String get bilibiliCookieStatus => _translate('bilibiliCookieStatus');
+  String get bilibiliSignedIn => _translate('bilibiliSignedIn');
+  String get bilibiliSavedCookieHint => _translate('bilibiliSavedCookieHint');
+  String get loginCookiesSaved => _translate('loginCookiesSaved');
+  String get loginSaveCookies => _translate('loginSaveCookies');
+  String get loginCookieSaveFailed => _translate('loginCookieSaveFailed');
+  String get loginCookiesUnavailable => _translate('loginCookiesUnavailable');
+  String get loginCookieReadFailed => _translate('loginCookieReadFailed');
+  String get webLoginUnknownError => _translate('webLoginUnknownError');
+  String get webLoginServerNotResponding =>
+      _translate('webLoginServerNotResponding');
+  String get webLoginConnectionRefused =>
+      _translate('webLoginConnectionRefused');
+  String get webLoginConnectionTimedOut =>
+      _translate('webLoginConnectionTimedOut');
+  String get webLoginConnectionClosed => _translate('webLoginConnectionClosed');
+  String get webLoginDnsError => _translate('webLoginDnsError');
+  String get webLoginCannotConnect => _translate('webLoginCannotConnect');
+  String get webLoginLoadFailed => _translate('webLoginLoadFailed');
+  String get webLoginErrorWithCode => _translate('webLoginErrorWithCode');
   String get clearCacheConfirm => _translate('clearCacheConfirm');
   String get cacheCleared => _translate('cacheCleared');
   String get cacheClearFailed => _translate('cacheClearFailed');

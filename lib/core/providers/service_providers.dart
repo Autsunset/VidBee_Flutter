@@ -2,6 +2,7 @@ import 'dart:ui';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../shared/i18n/app_localizations.dart';
 import '../models/models.dart';
 import '../services/services.dart';
 import '../database/app_database.dart';
@@ -14,7 +15,11 @@ final ytDlpServiceProvider = Provider<YtDlpService>((ref) {
 });
 
 final notificationServiceProvider = Provider<NotificationService>((ref) {
-  return NotificationService();
+  final service = NotificationService();
+  ref.listen(languageProvider, (_, code) {
+    service.messages = AppLocalizations(Locale(code));
+  }, fireImmediately: true);
+  return service;
 });
 
 final appUpdateServiceProvider = Provider<AppUpdateService>((ref) {
@@ -38,6 +43,7 @@ final downloadServiceProvider = Provider<DownloadService>((ref) {
     ytDlpService: ytDlpService,
     historyService: historyService,
     notificationService: notificationService,
+    messages: () => AppLocalizations(Locale(ref.read(languageProvider))),
   );
   ref.onDispose(() => service.dispose());
   return service;

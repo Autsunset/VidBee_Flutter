@@ -1,7 +1,21 @@
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vidbee_flutter/core/utils/download_filename.dart';
 
 void main() {
+  test('任务文件名稳定唯一，限制 UTF-8 长度且不引入额外模板', () {
+    const id = '1fa721eb-bef9-467a-bd7e-60939b293520';
+    final title = '标题/%(ext)s😀' * 100;
+    final stem = downloadOutputStem(id, title);
+    expect(stem, endsWith(id));
+    expect(stem, downloadOutputStem(id, title));
+    expect(stem, isNot(downloadOutputStem('other', title)));
+    expect(utf8.encode(stem).length, lessThan(200));
+    expect(stem, isNot(contains('/')));
+    expect(isYtDlpTemplatePath(stem), isFalse);
+  });
+
   group('isYtDlpTemplatePath', () {
     test('识别未展开模板', () {
       expect(isYtDlpTemplatePath('VidBee_%(title)s.%(ext)s'), isTrue);
@@ -74,6 +88,59 @@ void main() {
         },
       );
       expect(matched, '/d/VidBee_clip.webm');
+    });
+
+    test('同系列的较新文件不能覆盖精确匹配的标题', () {
+      const paths = {
+        '/d/VidBee_Lecture 1.mp4': 100,
+        '/d/VidBee_Lecture 10.mp4': 200,
+        '/d/VidBee_Lecture 2.mp4': 300,
+      };
+      expect(
+        matchDownloadedFileByTitle(
+          candidatePaths: paths.keys.toList(),
+          title: 'Lecture 1',
+          modifiedMsByPath: paths,
+        ),
+        '/d/VidBee_Lecture 1.mp4',
+      );
+    });
+
+    test('仅有公共前缀或多出后缀时不应误认成下载产物', () {
+      expect(
+        matchDownloadedFileByTitle(
+          candidatePaths: [
+            '/d/VidBee_Lecture 10.mp4',
+            '/d/VidBee_Lecture 2.mp4',
+            '/d/VidBee_Lecture 1.f137.mp4',
+            '/d/VidBee_L.mp4',
+          ],
+          title: 'Lecture 1',
+        ),
+        isNull,
+      );
+      expect(
+        matchDownloadedFileByTitle(
+          candidatePaths: ['/d/VidBee_Lecture 1.mp4'],
+          title: 'Lecture 10',
+        ),
+        isNull,
+      );
+    });
+
+    test('精确匹配优先于更新的截断标题', () {
+      const paths = {
+        '/d/VidBee_Long lecture title.mp4': 100,
+        '/d/VidBee_Long lecture.mp4': 200,
+      };
+      expect(
+        matchDownloadedFileByTitle(
+          candidatePaths: paths.keys.toList(),
+          title: 'Long lecture title',
+          modifiedMsByPath: paths,
+        ),
+        '/d/VidBee_Long lecture title.mp4',
+      );
     });
 
     test('标题对不上时回退到最新 VidBee 文件（相册扫描兜底）', () {

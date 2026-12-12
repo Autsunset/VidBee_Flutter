@@ -21,8 +21,9 @@ class AppEventBus {
 /// 任务更新事件
 class TaskUpdatedEvent {
   final DownloadTask task;
+  final bool progressOnly;
 
-  TaskUpdatedEvent({required this.task});
+  TaskUpdatedEvent({required this.task, this.progressOnly = false});
 }
 
 /// 下载进度更新事件

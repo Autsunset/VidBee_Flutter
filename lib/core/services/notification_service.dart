@@ -1,13 +1,18 @@
 // 通知服务
 // 用于显示下载进度的通知显示
 
+import 'dart:ui';
+
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import '../../shared/i18n/app_localizations.dart';
 
 /// 通知服务类
 class NotificationService {
   static final NotificationService _instance = NotificationService._internal();
   factory NotificationService() => _instance;
   NotificationService._internal();
+
+  AppLocalizations messages = AppLocalizations(const Locale('en'));
 
   final FlutterLocalNotificationsPlugin _notifications =
       FlutterLocalNotificationsPlugin();
@@ -56,8 +61,8 @@ class NotificationService {
     final AndroidNotificationDetails androidDetails =
         AndroidNotificationDetails(
           'download_channel',
-          '下载进度',
-          channelDescription: '显示视频下载进度',
+          messages.downloadInProgress,
+          channelDescription: messages.activeDownloads,
           importance: Importance.low,
           priority: Priority.low,
           showProgress: true,
@@ -77,7 +82,7 @@ class NotificationService {
       content += ' • $speed';
     }
     if (eta != null) {
-      content += ' • 剩余 $eta';
+      content += ' • ${messages.timeRemaining} $eta';
     }
 
     final notificationId = taskId.hashCode.abs() % 0x7FFFFFFF;
@@ -95,8 +100,8 @@ class NotificationService {
     final AndroidNotificationDetails androidDetails =
         AndroidNotificationDetails(
           'download_complete_channel',
-          '下载完成',
-          channelDescription: '显示视频下载完成',
+          messages.downloadCompleted,
+          channelDescription: messages.downloadSuccess,
           importance: Importance.high,
           priority: Priority.high,
         );
@@ -107,7 +112,12 @@ class NotificationService {
 
     final notificationId = taskId.hashCode.abs() % 0x7FFFFFFF;
 
-    await _notifications.show(notificationId, '下载完成', title, details);
+    await _notifications.show(
+      notificationId,
+      messages.downloadCompleted,
+      title,
+      details,
+    );
   }
 
   /// 显示下载失败通知
@@ -121,8 +131,8 @@ class NotificationService {
     final AndroidNotificationDetails androidDetails =
         AndroidNotificationDetails(
           'download_error_channel',
-          '下载失败',
-          channelDescription: '显示视频下载失败',
+          messages.downloadFailed,
+          channelDescription: messages.downloadFailed,
           importance: Importance.high,
           priority: Priority.high,
         );
@@ -135,7 +145,7 @@ class NotificationService {
 
     await _notifications.show(
       notificationId,
-      '下载失败',
+      messages.downloadFailed,
       '$title: $error',
       details,
     );

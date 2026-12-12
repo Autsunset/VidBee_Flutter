@@ -5,8 +5,10 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:ui';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
+import '../../shared/i18n/app_localizations.dart';
 import '../models/download_task.dart';
 import '../models/video_info.dart';
 import 'background_download_service.dart';
@@ -24,7 +26,10 @@ class DownloadService {
     required HistoryService historyService,
     required NotificationService notificationService,
     BackgroundDownloadService? backgroundDownloadService,
+    AppLocalizations Function()? messages,
+    this.retryDelay = const Duration(seconds: 1),
   }) : _ytDlpService = ytDlpService,
+       _messages = messages,
        _historyService = historyService,
        _notificationService = notificationService,
        _backgroundDownloadService =
@@ -35,11 +40,21 @@ class DownloadService {
   final NotificationService _notificationService;
   final BackgroundDownloadService _backgroundDownloadService;
   final Uuid _uuid = const Uuid();
+  final Duration retryDelay;
+  final AppLocalizations Function()? _messages;
+  AppLocalizations get _loc =>
+      _messages?.call() ?? AppLocalizations(const Locale('zh'));
 
   final Queue<DownloadTask> _downloadQueue = ListQueue<DownloadTask>();
   final Map<String, DownloadTask> _activeTasks = {};
-  // 下载成功后由 startDownload 返回的真实文件名，按 taskId 暂存，供历史记录使用
-  final Map<String, String> _resolvedFileNames = {};
+  final Map<String, DownloadTask> _pausedTasks = {};
+  final Set<String> _inFlight = {};
+  final Set<String> _nativeDownloads = {};
+  final Map<String, DownloadStatus> _stopRequests = {};
+  final Map<String, String> _networkFailures = {};
+  final Map<String, Completer<void>> _retryDelays = {};
+  final Map<String, DownloadTask> _awaitingOutput = {};
+  final Map<String, DownloadTask> _pendingHistory = {};
   final Map<String, int> _lastNotifiedProgress = {};
   int _maxConcurrentDownloads = 3;
   bool _notificationsEnabled = true;
@@ -47,18 +62,6 @@ class DownloadService {
   static const String _prefMaxConcurrent = 'max_concurrent_downloads';
   static const String _prefNotificationsEnabled = 'enable_notification';
   static const String _prefIncompleteTasks = 'incomplete_download_tasks';
-
-  /// 去重集合 / 文件名缓存的最大保留条目数，防止长会话下无上限增长。
-  /// 重复完成事件几乎与首次同时到达，保留最近若干条即足以去重。
-  static const int _maxRetainedTaskIds = 256;
-
-  /// 历史记录文件名回填的轮询重试次数与间隔。
-  static const int _historyUpdateMaxAttempts = 5;
-  static const Duration _historyUpdateRetryDelay = Duration(milliseconds: 20);
-
-  /// 完成事件常早于 startDownload 返回真实路径；保存历史前短暂等待路径回填。
-  static const int _resolvePathWaitAttempts = 50;
-  static const Duration _resolvePathWaitDelay = Duration(milliseconds: 20);
 
   StreamSubscription? _ytdlpProgressSubscription;
   StreamSubscription? _ytdlpStatusSubscription;
@@ -70,9 +73,6 @@ class DownloadService {
   Future<void>? _initializationFuture;
   Future<void>? _persistenceFuture;
   bool _persistenceRequested = false;
-  final Set<String> _completionHandledTaskIds = {};
-  final Map<String, DownloadStatus> _handledTerminalStatuses = {};
-  final Map<String, DownloadTask> _terminalTaskOverrides = {};
   final Map<String, Future<void>> _taskCompletions = {};
 
   /// 初始化下载服务
@@ -103,6 +103,7 @@ class DownloadService {
     await _loadPreferences();
     await _historyService.initialize();
     await _restoreIncompleteTasks();
+    _queuePaused = _downloadQueue.isNotEmpty;
     _setupYtDlpEventListeners();
     _backgroundTimeoutSubscription = _backgroundDownloadService.timeouts.listen(
       (_) => unawaited(_onBackgroundTimeout()),
@@ -111,7 +112,6 @@ class DownloadService {
     // 不在启动时调用 _processQueue()：它会启动恢复出的 pending 任务，
     // 进而触发 native 初始化。若存在遗留 pending 任务且 native 初始化在该机型
     // 上崩溃，会形成「每次启动都恢复→启动任务→native 崩溃」的死循环。
-    // pending 任务保留在队列中（UI 可见、可取消），等用户主动新增下载时再处理。
   }
 
   /// 从 SharedPreferences 读取下载相关设置
@@ -128,7 +128,7 @@ class DownloadService {
   void setMaxConcurrentDownloads(int value) {
     if (value <= 0) return;
     _maxConcurrentDownloads = value;
-    _processQueue();
+    if (_isInitialized) unawaited(_processQueue());
   }
 
   /// 更新通知开关（设置变更时由设置页调用）
@@ -137,7 +137,7 @@ class DownloadService {
     _notificationsEnabled = value;
     if (!value) {
       // 关闭开关时立即移除已有常驻进度通知，而不只是停止后续刷新。
-      for (final taskId in _activeTasks.keys) {
+      for (final taskId in _activeTasks.keys.followedBy(_awaitingOutput.keys)) {
         unawaited(_cancelNotification(taskId));
       }
       _lastNotifiedProgress.clear();
@@ -149,46 +149,45 @@ class DownloadService {
     // 监听下载状态变化
     _ytdlpStatusSubscription = eventBus.on<DownloadStatusChangedEvent>().listen(
       (event) {
-        final task = _activeTasks[event.taskId];
-        if (task != null) {
-          final updatedTask = task.copyWith(status: event.status);
-          _activeTasks[event.taskId] = updatedTask;
-          _notifyTaskUpdate(updatedTask);
-          unawaited(_persistIncompleteTasks());
-
-          // 如果下载完成，保存到历史记录并显示完成通知
-          if (event.status == DownloadStatus.completed) {
-            if (_notificationsEnabled) {
-              unawaited(_showDownloadCompleteNotification(task));
-            }
-            unawaited(_onTaskComplete(updatedTask));
-          } else if (event.status == DownloadStatus.cancelled) {
-            // 插件可能主动发出取消事件；必须释放并发槽位，不能只关闭通知。
-            unawaited(_cancelNotification(task.id));
-            unawaited(_onTaskComplete(updatedTask));
-          }
+        final task =
+            _activeTasks[event.taskId] ?? _awaitingOutput[event.taskId];
+        if (task == null || task.status == DownloadStatus.retrying) return;
+        if (event.status == DownloadStatus.cancelled ||
+            event.status == DownloadStatus.error) {
+          unawaited(_stopOrFinish(task, event.status));
+          return;
         }
+        if (_awaitingOutput.containsKey(task.id)) return;
+
+        if (event.status == DownloadStatus.completed) {
+          _activeTasks.remove(task.id);
+          final processing = task.copyWith(status: DownloadStatus.processing);
+          _awaitingOutput[task.id] = processing;
+          _notifyTaskUpdate(processing);
+          unawaited(_processQueue());
+          return;
+        }
+
+        final updatedTask = task.copyWith(status: event.status);
+        _activeTasks[event.taskId] = updatedTask;
+        _notifyTaskUpdate(updatedTask);
+        unawaited(_persistIncompleteTasks());
       },
     );
 
     // 监听下载错误
     _ytdlpErrorSubscription = eventBus.on<DownloadErrorEvent>().listen((event) {
-      final task = _activeTasks[event.taskId];
-      if (task != null) {
-        final updatedTask = task.copyWith(
-          status: DownloadStatus.error,
-          error: event.error,
-        );
-        _activeTasks[event.taskId] = updatedTask;
-        _notifyTaskUpdate(updatedTask);
-        unawaited(_persistIncompleteTasks());
-
-        // 显示错误通知
-        if (_notificationsEnabled) {
-          unawaited(_showDownloadErrorNotification(task, event.error));
+      final task = _activeTasks[event.taskId] ?? _awaitingOutput[event.taskId];
+      if (task != null && task.status != DownloadStatus.retrying) {
+        if (_nativeDownloads.contains(task.id) &&
+            !_stopRequests.containsKey(task.id) &&
+            _isNetworkFailure(event.error)) {
+          _networkFailures[task.id] = event.error;
+          return;
         }
-
-        unawaited(_onTaskComplete(updatedTask));
+        unawaited(
+          _stopOrFinish(task, DownloadStatus.error, error: event.error),
+        );
       }
     });
 
@@ -197,14 +196,16 @@ class DownloadService {
       event,
     ) {
       final task = _activeTasks[event.taskId];
-      if (task != null) {
+      if (task != null &&
+          task.status == DownloadStatus.downloading &&
+          event.progress.isFinite) {
         final progress = DownloadProgress(
-          percent: event.progress,
+          percent: event.progress.clamp(0.0, 100.0),
           eta: event.eta > 0 ? '${event.eta}s' : null,
         );
         final updatedTask = task.copyWith(progress: progress);
         _activeTasks[event.taskId] = updatedTask;
-        _notifyTaskUpdate(updatedTask);
+        eventBus.fire(TaskUpdatedEvent(task: updatedTask, progressOnly: true));
 
         // 更新下载进度通知
         final notificationProgress = event.progress.clamp(0, 100).toInt();
@@ -232,7 +233,7 @@ class DownloadService {
     try {
       await _notificationService.showDownloadProgress(
         taskId: task.id,
-        title: task.title ?? '正在下载...',
+        title: task.title ?? _loc.downloadInProgress,
         progress: progress,
         speed: details.currentSpeed,
         eta: details.eta,
@@ -246,7 +247,7 @@ class DownloadService {
     try {
       await _notificationService.showDownloadComplete(
         taskId: task.id,
-        title: task.title ?? '视频',
+        title: task.title ?? _loc.video,
       );
     } catch (e, stackTrace) {
       AppLogger.error('显示下载完成通知失败', e, stackTrace);
@@ -260,7 +261,7 @@ class DownloadService {
     try {
       await _notificationService.showDownloadError(
         taskId: task.id,
-        title: task.title ?? '视频',
+        title: task.title ?? _loc.video,
         error: error,
       );
     } catch (e, stackTrace) {
@@ -289,81 +290,43 @@ class DownloadService {
   }
 
   Future<void> _finishTask(DownloadTask task) async {
-    if (!_completionHandledTaskIds.add(task.id)) return;
-    _trimRetainedIds(_completionHandledTaskIds);
-    _handledTerminalStatuses[task.id] = task.status;
-    _trimRetainedTaskMap(_handledTerminalStatuses);
-
     _activeTasks.remove(task.id);
+    _awaitingOutput.remove(task.id);
+    _pendingHistory[task.id] = task;
+    _retryDelays.remove(task.id)?.complete();
     _lastNotifiedProgress.remove(task.id);
+    _notifyTaskUpdate(task);
 
-    // 终态已经释放并发槽位，立即调度下一项。成功任务仍可能等待最多约 1 秒
-    // 回填真实路径；这类历史元数据工作不应让下载队列空转。
-    _processQueue();
+    if (task.status == DownloadStatus.cancelled) {
+      unawaited(_cancelNotification(task.id));
+    } else if (_notificationsEnabled) {
+      if (task.status == DownloadStatus.completed) {
+        unawaited(_showDownloadCompleteNotification(task));
+      } else {
+        unawaited(
+          _showDownloadErrorNotification(
+            task,
+            task.error ?? _loc.downloadFailed,
+          ),
+        );
+      }
+    }
 
-    // 保存到历史记录
-    await _saveToHistory(task);
-    await _persistIncompleteTasks();
+    try {
+      await Future.wait([_processQueue(), _saveToHistory(task)]);
+      _pendingHistory.remove(task.id);
+      await _persistIncompleteTasks();
+    } catch (error, stackTrace) {
+      AppLogger.error('保存下载结果失败', error, stackTrace);
+    }
   }
 
   /// 保存到历史记录
   Future<void> _saveToHistory(DownloadTask task) async {
-    // 只有成功任务才可能等待 startDownload 回填真实路径。错误/取消任务没有
-    // 输出文件，若也轮询会让每个失败任务额外占用并发槽约 1 秒。
-    final String? usablePath;
-    if (task.status == DownloadStatus.completed) {
-      usablePath = await _awaitResolvedPath(task.id);
-    } else {
-      usablePath = _peekResolvedPath(task.id);
-      _resolvedFileNames.remove(task.id);
-    }
-    // startDownload 的最终返回值可能晚于 completed 事件。如果最终未返回
-    // 可用文件，使用失败终态覆盖先到达的成功事件，避免历史记录误报成功。
-    final effectiveTask = _terminalTaskOverrides[task.id] ?? task;
-    final effectivePath = effectiveTask.status == DownloadStatus.completed
-        ? usablePath
-        : null;
-    final fileSize = await _resolveFileSize(
-      effectivePath,
-      effectiveTask.fileSize,
-    );
-    final completedAt = DateTime.now().millisecondsSinceEpoch;
-
-    final enrichedTask = effectiveTask.copyWith(
-      completedAt: completedAt,
-      // duration/fileSize 保留任务里已有的有效值；文件 size 优先用落盘实测
-      fileSize: fileSize,
-      savedFileName: effectivePath != null
-          ? (effectiveTask.savedFileName ?? fileNameFromPath(effectivePath))
-          : effectiveTask.savedFileName,
-      // 仅在解析到真实文件路径时覆盖；避免把目录路径当最终文件路径展示
-      downloadPath: effectivePath ?? effectiveTask.downloadPath,
-    );
-    await _historyService.addToHistory(enrichedTask);
-  }
-
-  /// 等待 startDownload 回填真实路径；超时则返回当前缓存（可能为 null）。
-  Future<String?> _awaitResolvedPath(String taskId) async {
-    for (var i = 0; i < _resolvePathWaitAttempts; i++) {
-      if (_terminalTaskOverrides.containsKey(taskId)) return null;
-      final path = _peekResolvedPath(taskId);
-      if (path != null) {
-        _resolvedFileNames.remove(taskId);
-        return path;
-      }
-      await Future<void>.delayed(_resolvePathWaitDelay);
-    }
-    final latePath = _peekResolvedPath(taskId);
-    _resolvedFileNames.remove(taskId);
-    return latePath;
-  }
-
-  String? _peekResolvedPath(String taskId) {
-    final path = _resolvedFileNames[taskId];
-    if (path == null || path.isEmpty || isYtDlpTemplatePath(path)) {
-      return null;
-    }
-    return path;
+    final fileSize = task.status == DownloadStatus.completed
+        ? await _resolveFileSize(task.downloadPath, task.fileSize)
+        : task.fileSize;
+    await _historyService.addToHistory(task.copyWith(fileSize: fileSize));
   }
 
   /// 优先用落盘文件实测大小；失败再回退任务里已有的 filesize。
@@ -379,23 +342,27 @@ class DownloadService {
         AppLogger.debug('读取下载文件大小失败: $path, $e');
       }
     }
-    if (fallback != null && fallback > 0) return fallback;
     return fallback;
   }
 
   /// 处理队列
-  void _processQueue() {
-    if (_queuePaused) return;
-    while (_activeTasks.length < _maxConcurrentDownloads &&
+  Future<void> _processQueue() {
+    while (!_queuePaused &&
+        _activeTasks.length < _maxConcurrentDownloads &&
         _downloadQueue.isNotEmpty) {
-      final task = _downloadQueue.removeFirst();
+      final task = _downloadQueue
+          .where((task) => !_inFlight.contains(task.id))
+          .firstOrNull;
+      if (task == null) break;
+      _downloadQueue.remove(task);
       unawaited(_startTask(task));
     }
-    unawaited(_persistIncompleteTasks());
+    return _persistIncompleteTasks();
   }
 
   /// 启动任务
   Future<void> _startTask(DownloadTask task) async {
+    _inFlight.add(task.id);
     final updatedTask = task.copyWith(
       status: DownloadStatus.downloading,
       startedAt: DateTime.now().millisecondsSinceEpoch,
@@ -410,68 +377,46 @@ class DownloadService {
       await _persistIncompleteTasks();
       // Cancellation can arrive while the foreground service is starting.
       if (!_activeTasks.containsKey(task.id)) return;
-      final result = await _ytDlpService.startDownload(updatedTask);
-      if (result == null) {
-        await _failTaskWithoutOutput(updatedTask, '下载进程结束但没有返回输出文件');
-      } else if (isYtDlpTemplatePath(result)) {
-        // 防御：底层不应再返回模板路径；若仍返回则视为失败，避免污染历史。
-        AppLogger.error('下载返回未展开的模板路径，忽略: $result');
-        await _failTaskWithoutOutput(updatedTask, '下载完成但未能解析真实文件名');
-      } else {
-        // startDownload 返回了真实文件路径。完成事件可能已经（或尚未）触发，
-        // 因此既写入活动任务，也尝试更新已落库的历史记录。
-        final savedFileName = fileNameFromPath(result);
-        final activeTask = _activeTasks[task.id];
-        if (activeTask != null) {
-          _activeTasks[task.id] = activeTask.copyWith(
-            savedFileName: savedFileName,
-            downloadPath: result,
-          );
-        }
-        _resolvedFileNames[task.id] = result;
-        _trimResolvedFileNames();
-
-        // 成功返回真实文件是比事件流更可靠的终态信号。部分设备偶发丢失
-        // completed 事件时，主动收尾，避免任务永久占用并发槽位。
-        final currentTask = _activeTasks[task.id];
-        if (currentTask != null &&
-            currentTask.status != DownloadStatus.completed &&
-            currentTask.status != DownloadStatus.cancelled &&
-            currentTask.status != DownloadStatus.error) {
-          final completedTask = currentTask.copyWith(
-            status: DownloadStatus.completed,
-            savedFileName: savedFileName,
-            downloadPath: result,
-          );
-          _activeTasks[task.id] = completedTask;
-          _notifyTaskUpdate(completedTask);
-          if (_notificationsEnabled) {
-            unawaited(_showDownloadCompleteNotification(completedTask));
-          }
-          await _onTaskComplete(completedTask);
-        }
-        await _updateHistorySavedFile(task.id, result, savedFileName);
-        await _persistIncompleteTasks();
+      final result = await _downloadWithRetries(updatedTask);
+      final currentTask = _activeTasks[task.id] ?? _awaitingOutput[task.id];
+      if (currentTask == null) return;
+      if (_stopRequests.containsKey(task.id) && result == null) {
+        await _stopOrFinish(currentTask, DownloadStatus.cancelled);
+        return;
       }
+      if (result == null ||
+          result.trim().isEmpty ||
+          isYtDlpTemplatePath(result)) {
+        await _onTaskComplete(
+          currentTask.copyWith(
+            status: DownloadStatus.error,
+            error: isYtDlpTemplatePath(result)
+                ? _loc.downloadFilenameMissing
+                : _loc.downloadOutputMissing,
+          ),
+        );
+        return;
+      }
+      await _onTaskComplete(
+        currentTask.copyWith(
+          status: DownloadStatus.completed,
+          downloadPath: result,
+          savedFileName: fileNameFromPath(result),
+        ),
+      );
     } catch (e, stackTrace) {
       // 防御性处理：startDownload 抛出未预期异常时，避免任务卡在 downloading
       // 状态而长期占用并发槽位，导致整个队列停摆。
       AppLogger.error('下载任务执行异常', e, stackTrace);
-      final currentTask = _activeTasks[task.id];
+      final currentTask = _activeTasks[task.id] ?? _awaitingOutput[task.id];
       if (currentTask != null) {
-        final failedTask = currentTask.copyWith(
-          status: DownloadStatus.error,
-          error: currentTask.error ?? '下载执行异常: $e',
-        );
-        _activeTasks[task.id] = failedTask;
-        _notifyTaskUpdate(failedTask);
-        await _onTaskComplete(failedTask);
-      } else {
-        await _reconcilePrematureCompletion(
-          updatedTask.copyWith(
-            status: DownloadStatus.error,
-            error: updatedTask.error ?? '下载执行异常: $e',
-          ),
+        final message = e.toString().trim();
+        await _stopOrFinish(
+          currentTask,
+          DownloadStatus.error,
+          error: message.isEmpty
+              ? _loc.downloadFailed
+              : '${_loc.downloadFailed}: $message',
         );
       }
     } finally {
@@ -487,6 +432,57 @@ class DownloadService {
       } catch (e, stackTrace) {
         AppLogger.error('停止后台下载服务失败', e, stackTrace);
       }
+      _inFlight.remove(task.id);
+      _networkFailures.remove(task.id);
+      if (_downloadQueue.any((queued) => queued.id == task.id)) {
+        await _processQueue();
+      }
+    }
+  }
+
+  static bool _isNetworkFailure(String message) => RegExp(
+    r'timed? out|timeout|socketexception|connection (?:reset|refused|aborted)|'
+    r'network is unreachable|failed host lookup|temporary failure in name resolution|'
+    r'http error (?:408|429|500|502|503|504)\b',
+    caseSensitive: false,
+  ).hasMatch(message);
+
+  Future<String?> _downloadWithRetries(DownloadTask task) async {
+    for (var attempt = 0; ; attempt++) {
+      String? output;
+      String? failure;
+      _nativeDownloads.add(task.id);
+      try {
+        output = await _ytDlpService.startDownload(task);
+      } catch (error) {
+        if (!_isNetworkFailure(error.toString())) rethrow;
+        failure = error.toString();
+      } finally {
+        _nativeDownloads.remove(task.id);
+      }
+      final reported = _networkFailures.remove(task.id);
+      failure ??= reported;
+      final current = _activeTasks[task.id];
+      if (output != null ||
+          failure == null ||
+          current == null ||
+          _stopRequests.containsKey(task.id)) {
+        return output;
+      }
+      if (attempt >= 2) throw DownloadEngineFailure(failure);
+
+      final waiting = current.copyWith(status: DownloadStatus.retrying);
+      _activeTasks[task.id] = waiting;
+      _notifyTaskUpdate(waiting);
+      final delay = Completer<void>();
+      _retryDelays[task.id] = delay;
+      final timer = Timer(retryDelay * (1 << attempt), delay.complete);
+      await delay.future;
+      timer.cancel();
+      _retryDelays.remove(task.id);
+      if (!_activeTasks.containsKey(task.id) || _queuePaused) return null;
+      _activeTasks[task.id] = task;
+      _notifyTaskUpdate(task);
     }
   }
 
@@ -498,15 +494,9 @@ class DownloadService {
     for (final task in tasks) {
       final failedTask = task.copyWith(
         status: DownloadStatus.error,
-        error: '系统后台下载时限已到，请回到应用后重试',
+        error: _loc.downloadTimeout,
       );
-      _notifyTaskUpdate(failedTask);
       unawaited(_onTaskComplete(failedTask));
-      if (_notificationsEnabled) {
-        unawaited(
-          _showDownloadErrorNotification(failedTask, failedTask.error!),
-        );
-      }
     }
     for (final task in tasks) {
       try {
@@ -514,95 +504,6 @@ class DownloadService {
       } catch (e, stackTrace) {
         AppLogger.error('后台下载超时后停止任务失败', e, stackTrace);
       }
-    }
-  }
-
-  Future<void> _failTaskWithoutOutput(
-    DownloadTask startedTask,
-    String error,
-  ) async {
-    final currentTask = _activeTasks[startedTask.id];
-    if (currentTask != null &&
-        (currentTask.status == DownloadStatus.pending ||
-            currentTask.status == DownloadStatus.downloading ||
-            currentTask.status == DownloadStatus.processing)) {
-      final failedTask = currentTask.copyWith(
-        status: DownloadStatus.error,
-        error: currentTask.error ?? error,
-      );
-      _activeTasks[startedTask.id] = failedTask;
-      _notifyTaskUpdate(failedTask);
-      await _onTaskComplete(failedTask);
-      return;
-    }
-
-    await _reconcilePrematureCompletion(
-      startedTask.copyWith(status: DownloadStatus.error, error: error),
-    );
-  }
-
-  /// completed 事件可能早于 startDownload 的最终结果。仅校正这种提前成功，
-  /// 不能把用户取消或底层已报告的错误状态覆盖成另一种错误。
-  Future<void> _reconcilePrematureCompletion(DownloadTask failedTask) async {
-    if (_handledTerminalStatuses[failedTask.id] != DownloadStatus.completed) {
-      return;
-    }
-
-    _handledTerminalStatuses[failedTask.id] = DownloadStatus.error;
-    _terminalTaskOverrides[failedTask.id] = failedTask;
-    _trimRetainedTaskMap(_terminalTaskOverrides);
-    _notifyTaskUpdate(failedTask);
-    if (_notificationsEnabled) {
-      unawaited(
-        _showDownloadErrorNotification(
-          failedTask,
-          failedTask.error ?? '下载未生成可用文件',
-        ),
-      );
-    }
-
-    // insertOnConflictUpdate 负责覆盖可能已写入的成功记录；若首次成功写入仍在
-    // 等待路径，它也会读取上面的 override，从而不会在稍后反向覆盖失败状态。
-    await _saveToHistory(failedTask);
-    await _persistIncompleteTasks();
-  }
-
-  Future<void> _updateHistorySavedFile(
-    String taskId,
-    String path,
-    String savedFileName,
-  ) async {
-    final fileSize = await _resolveFileSize(path, null);
-    for (var attempt = 0; attempt < _historyUpdateMaxAttempts; attempt++) {
-      final updated = await _historyService.updateSavedFile(
-        taskId,
-        path,
-        savedFileName,
-        fileSize: fileSize,
-      );
-      if (updated) return;
-      if (!_completionHandledTaskIds.contains(taskId)) return;
-      await Future<void>.delayed(_historyUpdateRetryDelay);
-    }
-  }
-
-  /// 淘汰最早写入的去重 ID（LinkedHashSet 保留插入顺序）。
-  void _trimRetainedIds(Set<String> ids) {
-    while (ids.length > _maxRetainedTaskIds) {
-      ids.remove(ids.first);
-    }
-  }
-
-  /// 淘汰最早写入的已解析文件名缓存（兜底，正常路径在写入历史时已移除）。
-  void _trimResolvedFileNames() {
-    while (_resolvedFileNames.length > _maxRetainedTaskIds) {
-      _resolvedFileNames.remove(_resolvedFileNames.keys.first);
-    }
-  }
-
-  void _trimRetainedTaskMap(Map<String, Object?> entries) {
-    while (entries.length > _maxRetainedTaskIds) {
-      entries.remove(entries.keys.first);
     }
   }
 
@@ -639,7 +540,7 @@ class DownloadService {
     _notifyTaskUpdate(task);
     await _persistIncompleteTasks();
     _queuePaused = false;
-    _processQueue();
+    await _processQueue();
 
     return task;
   }
@@ -672,7 +573,7 @@ class DownloadService {
     _notifyTaskUpdate(task);
     await _persistIncompleteTasks();
     _queuePaused = false;
-    _processQueue();
+    await _processQueue();
 
     return task;
   }
@@ -690,43 +591,89 @@ class DownloadService {
     return path.substring(0, separatorIndex);
   }
 
-  /// 取消任务
-  Future<bool> cancelTask(String taskId) async {
-    final task = _activeTasks[taskId];
-    if (task != null) {
-      final cancelled = await _ytDlpService.cancelDownload(taskId);
-      if (cancelled && !_completionHandledTaskIds.contains(taskId)) {
-        // cancelDownload 可能同步触发 cancelled 事件；重新读取当前任务，避免
-        // 事件已收尾后又把旧任务塞回 activeTasks。
-        final currentTask = _activeTasks[taskId];
-        if (currentTask == null) return true;
-        final updatedTask = currentTask.copyWith(
-          status: DownloadStatus.cancelled,
-        );
-        _activeTasks[taskId] = updatedTask;
-        _notifyTaskUpdate(updatedTask);
-        await _onTaskComplete(updatedTask);
-      }
-      return cancelled;
-    }
+  Future<void> startQueue() async {
+    await initialize();
+    _queuePaused = false;
+    await _processQueue();
+  }
 
-    // 从队列中移除
-    DownloadTask? queuedTask;
-    for (final task in _downloadQueue) {
-      if (task.id == taskId) {
-        queuedTask = task;
-        break;
-      }
-    }
-    if (queuedTask != null) {
-      _downloadQueue.remove(queuedTask);
-      final updatedTask = queuedTask.copyWith(status: DownloadStatus.cancelled);
-      _notifyTaskUpdate(updatedTask);
+  Future<bool> resumeTask(String taskId) async {
+    final paused = _pausedTasks.remove(taskId);
+    if (paused == null) return false;
+    final pending = paused.copyWith(status: DownloadStatus.pending);
+    _downloadQueue.add(pending);
+    _notifyTaskUpdate(pending);
+    await startQueue();
+    return true;
+  }
+
+  Future<bool> pauseTask(String taskId) =>
+      _stopTask(taskId, DownloadStatus.paused);
+
+  Future<bool> cancelTask(String taskId) =>
+      _stopTask(taskId, DownloadStatus.cancelled);
+
+  Future<bool> _stopTask(String taskId, DownloadStatus status) async {
+    if (_stopRequests.containsKey(taskId)) return false;
+    final queued = _downloadQueue
+        .where((task) => task.id == taskId)
+        .firstOrNull;
+    final paused = _pausedTasks[taskId];
+    if (queued != null || paused != null) {
+      if (paused != null && status == DownloadStatus.paused) return false;
+      if (queued != null) _downloadQueue.remove(queued);
+      _pausedTasks.remove(taskId);
+      final updated = (queued ?? paused!).copyWith(status: status);
+      if (status == DownloadStatus.paused) _pausedTasks[taskId] = updated;
+      _notifyTaskUpdate(updated);
       await _persistIncompleteTasks();
       return true;
     }
 
-    return false;
+    if (!_activeTasks.containsKey(taskId)) return false;
+    _stopRequests[taskId] = status;
+    try {
+      if (_nativeDownloads.contains(taskId) &&
+          !await _ytDlpService.cancelDownload(taskId)) {
+        return _pausedTasks.containsKey(taskId);
+      }
+      final current = _activeTasks[taskId];
+      if (current != null) {
+        await _stopOrFinish(current, status);
+      } else {
+        await _taskCompletions[taskId];
+      }
+      return true;
+    } finally {
+      _stopRequests.remove(taskId);
+    }
+  }
+
+  Future<void> _stopOrFinish(
+    DownloadTask task,
+    DownloadStatus fallback, {
+    String? error,
+  }) async {
+    final status = _stopRequests[task.id] ?? fallback;
+    if (status != DownloadStatus.paused) {
+      await _onTaskComplete(
+        task.copyWith(
+          status: status,
+          error: status == DownloadStatus.error
+              ? error ?? _loc.downloadFailed
+              : null,
+        ),
+      );
+      return;
+    }
+    _activeTasks.remove(task.id);
+    _awaitingOutput.remove(task.id);
+    _lastNotifiedProgress.remove(task.id);
+    _retryDelays.remove(task.id)?.complete();
+    final paused = task.copyWith(status: DownloadStatus.paused);
+    _pausedTasks[task.id] = paused;
+    _notifyTaskUpdate(paused);
+    await Future.wait([_cancelNotification(task.id), _processQueue()]);
   }
 
   /// 获取所有活动任务
@@ -741,7 +688,12 @@ class DownloadService {
 
   /// 获取所有任务
   List<DownloadTask> getAllTasks() {
-    return [..._activeTasks.values, ..._downloadQueue];
+    return [
+      ..._activeTasks.values,
+      ..._awaitingOutput.values,
+      ..._downloadQueue,
+      ..._pausedTasks.values,
+    ];
   }
 
   /// 恢复上次退出前尚未完成的任务。
@@ -755,28 +707,33 @@ class DownloadService {
       if (decoded is! List) return;
 
       final restoredQueue = <DownloadTask>[];
-      final interruptedTasks = <DownloadTask>[];
+      final historyToRestore = <DownloadTask>[];
 
       for (final item in decoded) {
         if (item is! Map) continue;
         try {
           final task = DownloadTask.fromJson(Map<String, dynamic>.from(item));
           switch (task.status) {
+            case DownloadStatus.paused:
+              _pausedTasks[task.id] = task;
+              break;
             case DownloadStatus.pending:
-              restoredQueue.add(task);
+            case DownloadStatus.retrying:
+              restoredQueue.add(task.copyWith(status: DownloadStatus.pending));
               break;
             case DownloadStatus.downloading:
             case DownloadStatus.processing:
-              interruptedTasks.add(
+              historyToRestore.add(
                 task.copyWith(
                   status: DownloadStatus.error,
-                  error: task.error ?? '应用关闭或下载进程中断',
+                  error: task.error ?? _loc.downloadInterrupted,
                 ),
               );
               break;
             case DownloadStatus.completed:
             case DownloadStatus.error:
             case DownloadStatus.cancelled:
+              if (item['pendingHistory'] == true) historyToRestore.add(task);
               break;
           }
         } catch (e) {
@@ -788,8 +745,18 @@ class DownloadService {
         ..clear()
         ..addAll(restoredQueue);
 
-      for (final task in interruptedTasks) {
-        await _saveToHistory(task);
+      if (historyToRestore.isNotEmpty) {
+        final recordedIds = <String>{};
+        for (final task in historyToRestore) {
+          if (!recordedIds.add(task.id)) continue;
+          try {
+            if (await _historyService.hasHistory(task.id)) continue;
+            await _saveToHistory(task);
+          } catch (error, stackTrace) {
+            _pendingHistory[task.id] = task;
+            AppLogger.error('恢复下载历史失败，保留任务供下次启动重试', error, stackTrace);
+          }
+        }
       }
     } catch (e, stackTrace) {
       AppLogger.error('恢复未完成任务失败，已清空待恢复队列', e, stackTrace);
@@ -801,39 +768,28 @@ class DownloadService {
   }
 
   /// 持久化未完成任务，防止进程被杀后队列静默丢失。
-  Future<void> _persistIncompleteTasks() async {
+  Future<void> _persistIncompleteTasks() {
     _persistenceRequested = true;
-    final currentPersistence = _persistenceFuture;
-    if (currentPersistence != null) return currentPersistence;
-
-    final persistence = _drainPersistenceRequests();
-    _persistenceFuture = persistence;
-    try {
-      await persistence;
-    } finally {
-      if (identical(_persistenceFuture, persistence)) {
-        _persistenceFuture = null;
-      }
-    }
+    return _persistenceFuture ??= _drainPersistenceRequests();
   }
 
   /// 串行合并短时间内的写请求，避免状态事件并发覆盖较新的任务快照。
   Future<void> _drainPersistenceRequests() async {
-    while (_persistenceRequested) {
-      _persistenceRequested = false;
-      await _writeIncompleteTasksSnapshot();
+    try {
+      while (_persistenceRequested) {
+        _persistenceRequested = false;
+        await _writeIncompleteTasksSnapshot();
+      }
+    } finally {
+      _persistenceFuture = null;
     }
   }
 
   Future<void> _writeIncompleteTasksSnapshot() async {
     final incompleteTasks = [
-      ..._downloadQueue,
-      ..._activeTasks.values.where(
-        (task) =>
-            task.status == DownloadStatus.pending ||
-            task.status == DownloadStatus.downloading ||
-            task.status == DownloadStatus.processing,
-      ),
+      for (final task in getAllTasks()) task.toJson(),
+      for (final task in _pendingHistory.values)
+        {...task.toJson(), 'pendingHistory': true},
     ];
 
     final prefs = await SharedPreferences.getInstance();
@@ -842,14 +798,15 @@ class DownloadService {
       return;
     }
 
-    await prefs.setString(
-      _prefIncompleteTasks,
-      jsonEncode(incompleteTasks.map((task) => task.toJson()).toList()),
-    );
+    await prefs.setString(_prefIncompleteTasks, jsonEncode(incompleteTasks));
   }
 
   /// 清理资源
   void dispose() {
+    _queuePaused = true;
+    for (final delay in _retryDelays.values) {
+      if (!delay.isCompleted) delay.complete();
+    }
     _ytdlpProgressSubscription?.cancel();
     _ytdlpStatusSubscription?.cancel();
     _ytdlpErrorSubscription?.cancel();

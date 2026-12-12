@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:path_provider/path_provider.dart';
 
+import '../../shared/i18n/app_localizations.dart';
+
 /// 权限状态
 enum PermissionStatusType {
   granted,
@@ -150,26 +152,29 @@ class PermissionHelper {
     return showDialog(
       context: context,
       barrierDismissible: false,
-      builder: (context) => AlertDialog(
-        title: Text(title),
-        content: Text(message),
-        actions: [
-          TextButton(
-            onPressed: () {
-              Navigator.of(context).pop();
-              onDenied?.call();
-            },
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () {
-              Navigator.of(context).pop();
-              onGranted();
-            },
-            child: const Text('去设置'),
-          ),
-        ],
-      ),
+      builder: (context) {
+        final loc = AppLocalizations.of(context)!;
+        return AlertDialog(
+          title: Text(title),
+          content: Text(message),
+          actions: [
+            TextButton(
+              onPressed: () {
+                Navigator.of(context).pop();
+                onDenied?.call();
+              },
+              child: Text(loc.cancel),
+            ),
+            FilledButton(
+              onPressed: () {
+                Navigator.of(context).pop();
+                onGranted();
+              },
+              child: Text(loc.permissionOpenSettings),
+            ),
+          ],
+        );
+      },
     );
   }
 }
