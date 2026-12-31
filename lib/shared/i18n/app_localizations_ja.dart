@@ -126,6 +126,8 @@ class AppLocalizationsJa {
     'donate': '寄付',
     'rate': 'レート',
     'shareApp': 'アプリを共有',
+    'updateSource': '更新元',
+    'fastestSource': '自動（最速）',
     'checkForUpdates': '更新を確認',
     'updateAvailable': '更新が利用可能',
     'noUpdate': '最新バージョンです',

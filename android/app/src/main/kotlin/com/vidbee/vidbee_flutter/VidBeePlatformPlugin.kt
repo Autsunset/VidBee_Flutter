@@ -180,13 +180,24 @@ class VidBeePlatformPlugin : FlutterPlugin {
         }
     }
 
+    @Suppress("DEPRECATION")
     private fun installApk(filePath: String) {
         val file = File(filePath)
         if (!file.exists()) {
             throw IllegalArgumentException("APK file does not exist")
         }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
+        val pm = context.packageManager
+        val flags = android.content.pm.PackageManager.GET_SIGNATURES
+        val installed = pm.getPackageInfo(context.packageName, flags)
+        val apk = pm.getPackageArchiveInfo(file.path, flags)
+            ?: throw IllegalArgumentException("Invalid APK")
+        require(apk.packageName == installed.packageName && apk.versionCode > installed.versionCode &&
+            !apk.signatures.isNullOrEmpty() && apk.signatures.contentEquals(installed.signatures)) {
+            "APK package, version or signature mismatch"
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !pm.canRequestPackageInstalls()) {
             val intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
                 data = Uri.parse("package:${context.packageName}")
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

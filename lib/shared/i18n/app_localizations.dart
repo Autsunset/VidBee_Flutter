@@ -163,6 +163,8 @@ class AppLocalizations {
   String get donate => _translate('donate');
   String get rate => _translate('rate');
   String get shareApp => _translate('shareApp');
+  String get updateSource => _translate('updateSource');
+  String get fastestSource => _translate('fastestSource');
   String get checkForUpdates => _translate('checkForUpdates');
   String get updateAvailable => _translate('updateAvailable');
   String get noUpdate => _translate('noUpdate');

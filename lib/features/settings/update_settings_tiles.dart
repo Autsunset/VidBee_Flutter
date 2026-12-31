@@ -123,6 +123,7 @@ class _AppUpdateSettingsTileState extends ConsumerState<AppUpdateSettingsTile> {
   bool _isDownloading = false;
   double? _progress;
   AppReleaseInfo? _latestRelease;
+  late Future<UpdateSource> _source = UpdateSource.load();
 
   Future<void> _checkForUpdate() async {
     if (_isChecking || _isDownloading) return;
@@ -323,7 +324,32 @@ class _AppUpdateSettingsTileState extends ConsumerState<AppUpdateSettingsTile> {
         builder: (context, snapshot) =>
             Text(_subtitle(loc, snapshot.data ?? AppConstants.appVersion)),
       ),
-      trailing: busy ? null : const Icon(Icons.chevron_right),
+      trailing: busy
+          ? null
+          : FutureBuilder<UpdateSource>(
+              future: _source,
+              builder: (context, snapshot) => PopupMenuButton<UpdateSource>(
+                tooltip: loc.updateSource,
+                icon: const Icon(Icons.dns_outlined),
+                initialValue: snapshot.data,
+                onSelected: (value) async {
+                  await value.save();
+                  if (mounted) setState(() => _source = Future.value(value));
+                },
+                itemBuilder: (_) => [
+                  for (final source in UpdateSource.values)
+                    CheckedPopupMenuItem(
+                      value: source,
+                      checked: source == snapshot.data,
+                      child: Text(switch (source) {
+                        UpdateSource.auto => loc.fastestSource,
+                        UpdateSource.github => 'GitHub',
+                        UpdateSource.mirror => 'gh-proxy.com',
+                      }),
+                    ),
+                ],
+              ),
+            ),
       onTap: busy ? null : _checkForUpdate,
     );
   }

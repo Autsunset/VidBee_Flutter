@@ -1,11 +1,77 @@
 import 'dart:io';
 
+import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:vidbee_flutter/core/services/app_update_service.dart';
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
   group('AppUpdateService', () {
+    test('manual source is persisted and never uses the other route', () async {
+      SharedPreferences.setMockInitialValues({});
+      const url = 'https://github.com/release.apk';
+      await UpdateSource.mirror.save();
+      expect((await UpdateSource.load()).urls(url), [
+        'https://gh-proxy.com/$url',
+      ]);
+      await UpdateSource.github.save();
+      expect((await UpdateSource.load()).urls(url), [url]);
+    });
+
+    test(
+      'auto retries direct after a faster mirror delivers a corrupt APK',
+      () async {
+        SharedPreferences.setMockInitialValues({});
+        final directory = await Directory.systemTemp.createTemp('update');
+        addTearDown(() => directory.delete(recursive: true));
+        final original = PathProviderPlatform.instance;
+        PathProviderPlatform.instance = _LogDirectory(directory.path);
+        addTearDown(() => PathProviderPlatform.instance = original);
+        final attempts = <String>[];
+        final service = AppUpdateService(
+          temporaryDirectoryProvider: () async => directory,
+          client: _StreamClient((request) async {
+            final host = request.url.host;
+            if (request.headers.containsKey('Range')) {
+              if (host == 'github.com') {
+                await Future<void>.delayed(const Duration(milliseconds: 50));
+              }
+              return http.StreamedResponse(
+                Stream.value([80, 75, ...List.filled(32766, 0)]),
+                206,
+              );
+            }
+            attempts.add(host);
+            return http.StreamedResponse(
+              Stream.value(host == 'github.com' ? [97, 98, 99] : [0, 0, 0]),
+              200,
+            );
+          }),
+        );
+        addTearDown(service.dispose);
+        final file = await service.downloadReleaseAsset(
+          const AppReleaseInfo(
+            currentVersion: '1',
+            latestVersion: '2',
+            releaseName: '2',
+            releaseUrl: '',
+            isUpdateAvailable: true,
+            asset: AppReleaseAsset(
+              name: 'app.apk',
+              downloadUrl: 'https://github.com/release.apk',
+              size: 3,
+              digest:
+                  'sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+            ),
+          ),
+        );
+        expect(attempts, ['gh-proxy.com', 'github.com']);
+        expect(await file.readAsString(), 'abc');
+      },
+    );
+
     test('compares release versions without tag prefixes', () {
       expect(AppUpdateService.isNewerVersion('v1.0.13', '1.0.12'), isTrue);
       expect(AppUpdateService.isNewerVersion('v1.0.12', '1.0.12'), isFalse);
@@ -105,4 +171,12 @@ class _StreamClient extends http.BaseClient {
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) =>
       _send(request);
+}
+
+class _LogDirectory extends PathProviderPlatform {
+  _LogDirectory(this.path);
+  final String path;
+
+  @override
+  Future<String?> getApplicationDocumentsPath() async => path;
 }

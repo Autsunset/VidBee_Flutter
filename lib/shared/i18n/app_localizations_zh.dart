@@ -126,6 +126,8 @@ class AppLocalizationsZh {
     'donate': '捐赠',
     'rate': '评分',
     'shareApp': '分享应用',
+    'updateSource': '更新源',
+    'fastestSource': '自动测速',
     'checkForUpdates': '检查更新',
     'updateAvailable': '有更新可用',
     'noUpdate': '已是最新版本',

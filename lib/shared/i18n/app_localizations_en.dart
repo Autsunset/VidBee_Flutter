@@ -131,6 +131,8 @@ class AppLocalizationsEn {
     'donate': 'Donate',
     'rate': 'Rate',
     'shareApp': 'Share App',
+    'updateSource': 'Update source',
+    'fastestSource': 'Auto (fastest)',
     'checkForUpdates': 'Check for Updates',
     'updateAvailable': 'Update Available',
     'noUpdate': 'No Updates Available',

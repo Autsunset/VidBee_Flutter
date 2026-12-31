@@ -126,6 +126,8 @@ class AppLocalizationsKo {
     'donate': '기부',
     'rate': '평가',
     'shareApp': '앱 공유',
+    'updateSource': '업데이트 소스',
+    'fastestSource': '자동 (가장 빠른 서버)',
     'checkForUpdates': '업데이트 확인',
     'updateAvailable': '업데이트 가능',
     'noUpdate': '최신 버전입니다',
